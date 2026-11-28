@@ -9,13 +9,6 @@ enum class SectorState {
     BAD,
 }
 
-enum class ActiveRoute(val title: String, val subtitle: String) {
-    DASHBOARD("USB Repair", "OTG Host Ready"),
-    INFO("USB Drive Info", "Descriptors"),
-    SCSI("SCSI Console", "Bulk Transport"),
-    HEALTH("Health Check", "Diagnostics"),
-}
-
 enum class RunningMode {
     IDLE,
     SCAN,
