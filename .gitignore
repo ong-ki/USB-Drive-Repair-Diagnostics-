@@ -1,7 +1,13 @@
-node_modules/
+.gradle/
 build/
-dist/
-coverage/
+app/build/
+local.properties
+.idea/
+*.iml
+*.apk
+*.aab
+*.jks
+*.keystore
 .DS_Store
 *.log
 .env*
