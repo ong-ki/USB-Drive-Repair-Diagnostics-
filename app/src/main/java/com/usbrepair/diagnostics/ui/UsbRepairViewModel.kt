@@ -64,6 +64,8 @@ data class UsbRepairUiState(
     val isEjected: Boolean = false,
     val ejectedDeviceName: String? = null,
     val runningMode: RunningMode = RunningMode.IDLE,
+    /** Which kind of task the progress/telemetry currently describes (survives after it finishes). */
+    val lastRunMode: RunningMode = RunningMode.IDLE,
     val taskTitle: String = "Idle",
     val progress: Float = 0f,
     val currentLba: Long = 0L,
@@ -351,6 +353,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                 pendingDestructiveAction = null,
                 pendingFullScanConfirm = false,
                 runningMode = RunningMode.IDLE,
+                lastRunMode = RunningMode.IDLE,
                 probeRunning = false,
                 taskTitle = "Ejected - Available in File Manager",
                 progress = 0f,
@@ -444,6 +447,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                 pendingDestructiveAction = null,
                 pendingFullScanConfirm = false,
                 runningMode = RunningMode.IDLE,
+                lastRunMode = RunningMode.IDLE,
                 probeRunning = false,
                 taskTitle = "Disconnected",
                 progress = 0f,
@@ -504,6 +508,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                         ejectedDeviceName = null,
                         activeRoute = ActiveRoute.DASHBOARD,
                         runningMode = RunningMode.IDLE,
+                        lastRunMode = RunningMode.IDLE,
                         taskTitle = "Ready for Surface Scan",
                         progress = 0f,
                         currentLba = 0L,
@@ -543,8 +548,9 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
             val spark = mutableListOf<Float>()
             _uiState.update {
                 it.copy(
-                    activeRoute = ActiveRoute.DASHBOARD,
+                    activeRoute = ActiveRoute.SCAN,
                     runningMode = RunningMode.SCAN,
+                    lastRunMode = RunningMode.SCAN,
                     taskTitle = "Quick Scan (100 samples)",
                     progress = 0f,
                     currentLba = 0L,
@@ -612,8 +618,9 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
 
             _uiState.update {
                 it.copy(
-                    activeRoute = ActiveRoute.DASHBOARD,
+                    activeRoute = ActiveRoute.SCAN,
                     runningMode = RunningMode.SCAN,
+                    lastRunMode = RunningMode.SCAN,
                     taskTitle = "Full Scan (All LBAs)",
                     progress = 0f,
                     currentLba = 0L,
@@ -702,8 +709,9 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
 
             _uiState.update {
                 it.copy(
-                    activeRoute = ActiveRoute.DASHBOARD,
+                    activeRoute = ActiveRoute.SCAN,
                     runningMode = RunningMode.REPAIR,
+                    lastRunMode = RunningMode.REPAIR,
                     taskTitle = "Zero-Fill & Verify Repair",
                     progress = 0f,
                     statusNotice = null,
@@ -758,16 +766,16 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
 
-        val sectors = MutableList(TOTAL_CELLS) { SectorState.UNSCANNED }
         _uiState.update {
             it.copy(
-                activeRoute = ActiveRoute.DASHBOARD,
+                activeRoute = ActiveRoute.FORMAT,
                 runningMode = RunningMode.FORMAT,
+                lastRunMode = RunningMode.FORMAT,
                 taskTitle = "Preparing FAT32 Format",
                 progress = 0f,
                 currentLba = 0L,
                 speedMbSec = 0.0,
-                sectors = sectors.toList(),
+                sectors = List(TOTAL_CELLS) { SectorState.UNSCANNED },
                 statusNotice = null,
             )
         }
@@ -786,8 +794,6 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                 val now = System.nanoTime()
                 if (p.fraction < 1f && now - lastEmitNs < 100_000_000L) return@formatFat32
                 lastEmitNs = now
-                val fillTo = (p.fraction * TOTAL_CELLS).toInt().coerceIn(0, TOTAL_CELLS)
-                for (i in 0 until fillTo) sectors[i] = SectorState.OK
                 spark += p.speedMbSec.toFloat()
                 if (spark.size > 10) spark.removeAt(0)
                 _uiState.update {
@@ -797,7 +803,6 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                         currentLba = p.currentLba,
                         speedMbSec = p.speedMbSec,
                         sparkData = spark.toList(),
-                        sectors = sectors.toList(),
                     )
                 }
             }

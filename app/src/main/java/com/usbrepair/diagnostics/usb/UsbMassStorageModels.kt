@@ -11,6 +11,8 @@ enum class SectorState {
 
 enum class ActiveRoute(val title: String, val subtitle: String) {
     DASHBOARD("USB Repair", "OTG Host Ready"),
+    SCAN("Surface Scan", "Read Test"),
+    FORMAT("Format Drive", "FAT32 · Erases Data"),
     INFO("USB Drive Info", "Descriptors"),
     SCSI("SCSI Console", "Bulk Transport"),
     HEALTH("Health Check", "Diagnostics"),

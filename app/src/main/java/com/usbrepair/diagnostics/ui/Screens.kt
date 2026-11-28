@@ -74,11 +74,13 @@ import com.usbrepair.diagnostics.ui.theme.LocalDiagnosticPalette
 import com.usbrepair.diagnostics.ui.theme.MonoFont
 import com.usbrepair.diagnostics.usb.ActiveRoute
 import com.usbrepair.diagnostics.usb.DestructiveAction
+import com.usbrepair.diagnostics.usb.Fat32Formatter
 import com.usbrepair.diagnostics.usb.RunningMode
 import com.usbrepair.diagnostics.usb.ScanMode
 import com.usbrepair.diagnostics.usb.ScsiCommandType
 import com.usbrepair.diagnostics.usb.ScsiLogEntry
 import com.usbrepair.diagnostics.usb.UsbDriveInfo
+import com.usbrepair.diagnostics.usb.formatCapacityBytes
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -178,6 +180,8 @@ fun UsbRepairApp(viewModel: UsbRepairViewModel) {
             NavigationBar(containerColor = palette.surface) {
                 val tabs = listOf(
                     Triple(ActiveRoute.DASHBOARD, "Home", Icons.Rounded.Home),
+                    Triple(ActiveRoute.SCAN, "Scan", Icons.Rounded.Search),
+                    Triple(ActiveRoute.FORMAT, "Format", Icons.Rounded.DeleteForever),
                     Triple(ActiveRoute.INFO, "Info", Icons.Rounded.Info),
                     Triple(ActiveRoute.SCSI, "SCSI", Icons.Rounded.Terminal),
                     Triple(ActiveRoute.HEALTH, "Health", Icons.Rounded.HealthAndSafety),
@@ -189,7 +193,7 @@ fun UsbRepairApp(viewModel: UsbRepairViewModel) {
                         onClick = { viewModel.navigateTo(route) },
                         enabled = enabled,
                         icon = { Icon(icon, contentDescription = label) },
-                        label = { Text(label, fontSize = 11.sp) },
+                        label = { Text(label, fontSize = 10.sp, maxLines = 1) },
                     )
                 }
             }
@@ -204,7 +208,27 @@ fun UsbRepairApp(viewModel: UsbRepairViewModel) {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             val activeDrive = state.activeDrive
+            state.statusNotice?.let { notice ->
+                StatusNoticeBanner(notice = notice, onDismiss = { viewModel.dismissStatusNotice() })
+            }
             when {
+                state.activeRoute == ActiveRoute.SCAN && activeDrive != null -> {
+                    ScanScreen(
+                        state = state,
+                        onSelectScanMode = { viewModel.selectScanMode(it) },
+                        onScan = { viewModel.requestStartScan() },
+                        onRequestRepair = { viewModel.requestDestructiveAction(DestructiveAction.REPAIR) },
+                        onStop = { viewModel.stopOperation() },
+                    )
+                }
+                state.activeRoute == ActiveRoute.FORMAT && activeDrive != null -> {
+                    FormatScreen(
+                        state = state,
+                        drive = activeDrive,
+                        onRequestFormat = { viewModel.requestDestructiveAction(DestructiveAction.FORMAT) },
+                        onStop = { viewModel.stopOperation() },
+                    )
+                }
                 state.activeRoute == ActiveRoute.INFO && activeDrive != null -> {
                     UsbInfoScreen(drive = activeDrive)
                 }
@@ -227,11 +251,6 @@ fun UsbRepairApp(viewModel: UsbRepairViewModel) {
                         onOpenDeviceSheet = { viewModel.openDeviceSheet() },
                         onEject = { viewModel.eject() },
                         onReconnect = { viewModel.reconnect() },
-                        onDismissNotice = { viewModel.dismissStatusNotice() },
-                        onSelectScanMode = { viewModel.selectScanMode(it) },
-                        onScan = { viewModel.requestStartScan() },
-                        onRequestFormat = { viewModel.requestDestructiveAction(DestructiveAction.FORMAT) },
-                        onRequestRepair = { viewModel.requestDestructiveAction(DestructiveAction.REPAIR) },
                         onStop = { viewModel.stopOperation() },
                         onNavigate = { viewModel.navigateTo(it) },
                     )
@@ -313,22 +332,19 @@ fun UsbRepairApp(viewModel: UsbRepairViewModel) {
 }
 
 @Composable
+@Composable
 private fun DashboardScreen(
     state: UsbRepairUiState,
     onOpenDeviceSheet: () -> Unit,
     onEject: () -> Unit,
     onReconnect: () -> Unit,
-    onDismissNotice: () -> Unit,
-    onSelectScanMode: (ScanMode) -> Unit,
-    onScan: () -> Unit,
-    onRequestFormat: () -> Unit,
-    onRequestRepair: () -> Unit,
     onStop: () -> Unit,
     onNavigate: (ActiveRoute) -> Unit,
 ) {
     val palette = LocalDiagnosticPalette.current
     val drive = state.activeDrive
 
+    // Drive identity card / released / empty OTG state
     // 1. Drive Identity Card or Empty OTG State
     if (drive != null) {
         Surface(
@@ -549,32 +565,126 @@ private fun DashboardScreen(
         }
     }
 
-    // Status Notice Banner
-    state.statusNotice?.let { notice ->
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = palette.surface,
-            border = BorderStroke(1.dp, palette.border),
+    // A running task is summarised here; the full controls live on its own tab (Scan / Format).
+    if (drive != null && state.isRunning) {
+        RunningTaskSummary(
+            state = state,
+            onStop = onStop,
+            onOpen = {
+                onNavigate(if (state.runningMode == RunningMode.FORMAT) ActiveRoute.FORMAT else ActiveRoute.SCAN)
+            },
+        )
+    }
+}
+
+@Composable
+private fun StatusNoticeBanner(notice: String, onDismiss: () -> Unit) {
+    val palette = LocalDiagnosticPalette.current
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = palette.surface,
+        border = BorderStroke(1.dp, palette.border),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
+            Text(
+                text = notice,
+                fontSize = 12.sp,
+                color = palette.textPrimary,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = palette.textMuted, modifier = Modifier.size(16.dp))
+            }
+        }
+    }
+}
+
+/** Compact progress card shown on Home while a scan/repair/format is running. */
+@Composable
+private fun RunningTaskSummary(
+    state: UsbRepairUiState,
+    onStop: () -> Unit,
+    onOpen: () -> Unit,
+) {
+    val palette = LocalDiagnosticPalette.current
+    val isDestructive = state.runningMode == RunningMode.FORMAT || state.runningMode == RunningMode.REPAIR
+    val accent = if (isDestructive) palette.bad else palette.primary
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = palette.surface,
+        border = BorderStroke(1.dp, palette.border),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = notice,
-                    fontSize = 12.sp,
+                    text = state.taskTitle,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
                     color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                IconButton(onClick = onDismissNotice, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = palette.textMuted, modifier = Modifier.size(16.dp))
+                Text(
+                    text = String.format(Locale.US, "%.1f%%", state.progress * 100f),
+                    fontFamily = MonoFont,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = accent,
+                )
+            }
+            LinearProgressIndicator(
+                progress = { state.progress.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                color = accent,
+                trackColor = palette.unscanned,
+                strokeCap = StrokeCap.Round,
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = onOpen,
+                    modifier = Modifier.weight(1f).height(38.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, palette.border),
+                ) {
+                    Text("View Details", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = onStop,
+                    modifier = Modifier.weight(1f).height(38.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, palette.destructiveBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = palette.destructiveSoftBg,
+                        contentColor = palette.destructiveText,
+                    ),
+                ) {
+                    Text("Stop", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
     }
+}
 
-    // 2. Unified Live Task & Telemetry Card
+/**
+ * Live task + telemetry card. [showSurfaceStats] adds the health ring and bad-sector count
+ * (scan/repair); format only needs progress and speed.
+ */
+@Composable
+private fun TaskProgressCard(
+    state: UsbRepairUiState,
+    onStop: () -> Unit,
+    showSurfaceStats: Boolean,
+) {
+    val palette = LocalDiagnosticPalette.current
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = palette.surface,
@@ -584,7 +694,7 @@ private fun DashboardScreen(
         ),
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
-            val isDestructive = state.runningMode == RunningMode.FORMAT || state.runningMode == RunningMode.REPAIR
+            val isDestructive = state.lastRunMode == RunningMode.FORMAT || state.lastRunMode == RunningMode.REPAIR
             val accent = if (isDestructive) palette.bad else palette.primary
 
             Row(
@@ -602,7 +712,7 @@ private fun DashboardScreen(
                     modifier = Modifier.weight(1f),
                 )
                 Text(
-                    text = if (state.runningMode == RunningMode.SCAN && state.scanMode == ScanMode.FULL) {
+                    text = if (state.lastRunMode == RunningMode.SCAN && state.scanMode == ScanMode.FULL) {
                         String.format(Locale.US, "%.1f%%", state.progress * 100f)
                     } else {
                         "${(state.progress * 100).toInt()}%"
@@ -653,7 +763,7 @@ private fun DashboardScreen(
                         contentColor = palette.destructiveText,
                     ),
                 ) {
-                    Text("Cancel Scan / Operation", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Cancel Operation", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
 
@@ -662,7 +772,7 @@ private fun DashboardScreen(
             Spacer(Modifier.height(14.dp))
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(
+                if (showSurfaceStats) Row(
                     modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -708,8 +818,21 @@ private fun DashboardScreen(
             }
         }
     }
+}
 
-    // 3. Scan Mode Selector + Primary Drive Operations + Tool Shortcuts
+// ---------------------------------------------------------------- Scan tab
+
+@Composable
+private fun ScanScreen(
+    state: UsbRepairUiState,
+    onSelectScanMode: (ScanMode) -> Unit,
+    onScan: () -> Unit,
+    onRequestRepair: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val palette = LocalDiagnosticPalette.current
+    val drive = state.activeDrive
+    // Scan mode selector
     val canOperate = state.isConnected && !state.isRunning
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -781,53 +904,26 @@ private fun DashboardScreen(
         }
     }
 
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Button(
-            onClick = onScan,
-            enabled = canOperate,
-            modifier = Modifier.weight(1f).height(46.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
-        ) {
-            Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = if (state.scanMode == ScanMode.QUICK) "Quick Scan" else "Full Scan",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
-
-        OutlinedButton(
-            onClick = onRequestFormat,
-            enabled = canOperate,
-            modifier = Modifier.weight(1f).height(46.dp),
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, if (canOperate) palette.destructiveBorder else palette.border),
-            colors = ButtonDefaults.outlinedButtonColors(
-                containerColor = if (canOperate) palette.destructiveSoftBg else palette.surface,
-                contentColor = if (canOperate) palette.destructiveText else palette.textMuted,
-            ),
-        ) {
-            Icon(Icons.Rounded.DeleteForever, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("Format Drive", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        }
+    Button(
+        onClick = onScan,
+        enabled = canOperate,
+        modifier = Modifier.fillMaxWidth().height(46.dp),
+        shape = RoundedCornerShape(14.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = palette.primary),
+    ) {
+        Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = if (state.scanMode == ScanMode.QUICK) "Start Quick Scan" else "Start Full Scan",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
     }
 
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        ToolShortcutButton("USB Info", Icons.Rounded.Info, canOperate, Modifier.weight(1f)) {
-            onNavigate(ActiveRoute.INFO)
-        }
-        ToolShortcutButton("SCSI CDB", Icons.Rounded.Terminal, canOperate, Modifier.weight(1f)) {
-            onNavigate(ActiveRoute.SCSI)
-        }
-        ToolShortcutButton("Health", Icons.Rounded.HealthAndSafety, canOperate, Modifier.weight(1f)) {
-            onNavigate(ActiveRoute.HEALTH)
-        }
+    if (state.lastRunMode == RunningMode.SCAN || state.lastRunMode == RunningMode.REPAIR) {
+        TaskProgressCard(state = state, onStop = onStop, showSurfaceStats = true)
     }
 
-    // 4. Sector Surface Map Card
     Surface(
         shape = RoundedCornerShape(20.dp),
         color = palette.surface,
@@ -839,16 +935,7 @@ private fun DashboardScreen(
                 totalBlocks = drive?.totalBlocks ?: 0L,
             )
 
-            if (state.isRunning) {
-                Spacer(Modifier.height(12.dp))
-                OutlinedButton(
-                    onClick = onStop,
-                    modifier = Modifier.fillMaxWidth().height(42.dp),
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Text("Stop Operation", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                }
-            } else if (state.isConnected && state.errorCount > 0) {
+            if (!state.isRunning && state.isConnected && state.errorCount > 0) {
                 Spacer(Modifier.height(12.dp))
                 Button(
                     onClick = onRequestRepair,
@@ -868,6 +955,96 @@ private fun DashboardScreen(
     }
 }
 
+// ---------------------------------------------------------------- Format tab
+
+@Composable
+private fun FormatScreen(
+    state: UsbRepairUiState,
+    drive: UsbDriveInfo,
+    onRequestFormat: () -> Unit,
+    onStop: () -> Unit,
+) {
+    val palette = LocalDiagnosticPalette.current
+    val canOperate = state.isConnected && !state.isRunning
+    val layout = remember(drive.totalBlocks, drive.blockSize) {
+        Fat32Formatter.computeLayout(drive.totalBlocks, drive.blockSize)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = palette.surface,
+        border = BorderStroke(1.dp, palette.border),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(
+                text = "Format as FAT32",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.textPrimary,
+            )
+            Text(
+                text = "Erases everything on ${drive.productName} and writes a fresh MBR partition table with one FAT32 volume.",
+                fontSize = 12.sp,
+                color = palette.textMuted,
+            )
+            HorizontalDivider(color = palette.border)
+            val rows = buildList {
+                add("Target" to "${drive.productName} · ${drive.capacityLabel}")
+                add("Partition table" to "MBR (1 partition, 1 MiB aligned)")
+                add("File system" to "FAT32")
+                layout.onSuccess {
+                    add("Cluster size" to formatCapacityBytes(it.clusterBytes.toLong()))
+                    add("Usable space" to formatCapacityBytes(it.freeClusters * it.clusterBytes))
+                }
+            }
+            rows.forEach { (label, value) ->
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(label, fontSize = 12.sp, color = palette.textMuted)
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = value,
+                        fontFamily = MonoFont,
+                        fontSize = 12.sp,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            val layoutError = layout.exceptionOrNull()
+            if (layoutError != null) {
+                Text(
+                    text = "Cannot format: ${layoutError.message}",
+                    fontSize = 12.sp,
+                    color = palette.bad,
+                )
+            }
+        }
+    }
+
+    val canFormat = canOperate && layout.isSuccess
+    OutlinedButton(
+        onClick = onRequestFormat,
+        enabled = canFormat,
+        modifier = Modifier.fillMaxWidth().height(46.dp),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, if (canFormat) palette.destructiveBorder else palette.border),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = if (canFormat) palette.destructiveSoftBg else palette.surface,
+            contentColor = if (canFormat) palette.destructiveText else palette.textMuted,
+        ),
+    ) {
+        Icon(Icons.Rounded.DeleteForever, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(Modifier.width(6.dp))
+        Text("Format Drive", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    }
+
+    if (state.lastRunMode == RunningMode.FORMAT) {
+        TaskProgressCard(state = state, onStop = onStop, showSurfaceStats = false)
+    }
+}
+
+
 @Composable
 private fun HeroMetric(label: String, value: String, modifier: Modifier = Modifier) {
     Column(modifier = modifier) {
@@ -882,33 +1059,6 @@ private fun HeroMetric(label: String, value: String, modifier: Modifier = Modifi
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-    }
-}
-
-@Composable
-private fun ToolShortcutButton(
-    label: String,
-    icon: ImageVector,
-    enabled: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit,
-) {
-    val palette = LocalDiagnosticPalette.current
-    OutlinedButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = modifier.height(42.dp),
-        shape = RoundedCornerShape(12.dp),
-        contentPadding = PaddingValues(horizontal = 8.dp),
-        border = BorderStroke(1.dp, palette.border),
-        colors = ButtonDefaults.outlinedButtonColors(
-            containerColor = palette.surface,
-            contentColor = palette.textPrimary,
-        ),
-    ) {
-        Icon(icon, contentDescription = null, tint = palette.primary, modifier = Modifier.size(15.dp))
-        Spacer(Modifier.width(4.dp))
-        Text(label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }
 
