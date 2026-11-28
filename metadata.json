@@ -1,0 +1,6 @@
+{
+  "name": "USB Drive Repair & Diagnostics — Android UI Preview",
+  "description": "Interactive 390x844 Material 3 mobile preview of an unrooted Android USB Host diagnostics, bad sector scanner, and raw-block formatter.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
