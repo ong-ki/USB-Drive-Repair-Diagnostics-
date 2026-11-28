@@ -12,7 +12,6 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.usbrepair.diagnostics.usb.ActiveRoute
 import com.usbrepair.diagnostics.usb.BadBlockRange
 import com.usbrepair.diagnostics.usb.DestructiveAction
 import com.usbrepair.diagnostics.usb.DriveScanner
@@ -51,10 +50,18 @@ data class AttachedDeviceItem(
     val subtitle: String,
 )
 
+enum class LogLevel { INFO, SUCCESS, WARNING, ERROR }
+
+data class OperationLogEntry(
+    val id: Long,
+    val timestamp: String,
+    val level: LogLevel,
+    val message: String,
+)
+
 data class UsbRepairUiState(
     val darkMode: Boolean = false,
     val hapticsOn: Boolean = true,
-    val activeRoute: ActiveRoute = ActiveRoute.DASHBOARD,
     val deviceSheetOpen: Boolean = false,
     val pendingDestructiveAction: DestructiveAction? = null,
     val scanMode: ScanMode = ScanMode.QUICK,
@@ -74,9 +81,13 @@ data class UsbRepairUiState(
     val sectors: List<SectorState> = List(100) { SectorState.UNSCANNED },
     val scsiLogs: List<ScsiLogEntry> = emptyList(),
     val statusNotice: String? = null,
-    val snackbarMessage: String? = null,
     val badSectorFlash: Boolean = false,
     val probeRunning: Boolean = false,
+    val activityLog: List<OperationLogEntry> = emptyList(),
+    /** Operation the progress fields belong to; kept after it finishes so its tab can show the outcome. */
+    val lastMode: RunningMode = RunningMode.IDLE,
+    /** Outcome message of [lastMode]'s most recent run. */
+    val lastResult: String? = null,
 ) {
     val isRunning: Boolean get() = runningMode != RunningMode.IDLE
     val isConnected: Boolean get() = activeDrive != null
@@ -95,7 +106,23 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
 
     companion object {
         private const val TOTAL_CELLS = 100
+        private const val MAX_ACTIVITY_LOG = 200
+
+        internal fun classifyLog(message: String): LogLevel {
+            val m = message.lowercase(Locale.US)
+            return when {
+                listOf("fail", "denied", "cannot", "permanently damaged", "unreadable", "not usb mass storage")
+                    .any { it in m } -> LogLevel.ERROR
+                listOf("abort", "cancel", "stopped", "partial", "detached", "no usb mass storage")
+                    .any { it in m } -> LogLevel.WARNING
+                listOf("complete", "passed", "connected to", "verified", "reallocated", "created", "released")
+                    .any { it in m } -> LogLevel.SUCCESS
+                else -> LogLevel.INFO
+            }
+        }
     }
+
+    private val logTimeFormat = java.text.SimpleDateFormat("HH:mm:ss", Locale.US)
 
     private val controller = UsbHostController(application)
     private val logSeq = AtomicLong(1L)
@@ -115,7 +142,49 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
     private var usbSessionScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
+        observeActivity()
         refreshUsbDevices(autoConnectIfPermitted = true)
+    }
+
+    /**
+     * Builds the human-readable operation log from state transitions, so every task title,
+     * status notice and newly detected bad LBA batch is recorded in one place.
+     */
+    private fun observeActivity() {
+        viewModelScope.launch {
+            var prevTitle: String? = null
+            var prevNotice: String? = null
+            var prevBad = 0
+            uiState.collect { s ->
+                if (s.taskTitle != prevTitle) {
+                    if (prevTitle != null && s.taskTitle != "Idle") appendLog(s.taskTitle)
+                    prevTitle = s.taskTitle
+                }
+                if (s.statusNotice != null && s.statusNotice != prevNotice) appendLog(s.statusNotice)
+                prevNotice = s.statusNotice
+                if (s.badLbaBatchCount > prevBad) {
+                    appendLog(
+                        String.format(Locale.US, "Unreadable LBA batch near LBA %,d", s.currentLba),
+                        LogLevel.ERROR,
+                    )
+                }
+                prevBad = s.badLbaBatchCount
+            }
+        }
+    }
+
+    private fun appendLog(message: String, level: LogLevel = classifyLog(message)) {
+        val entry = OperationLogEntry(
+            id = logSeq.getAndIncrement(),
+            timestamp = logTimeFormat.format(java.util.Date()),
+            level = level,
+            message = message,
+        )
+        _uiState.update { it.copy(activityLog = (listOf(entry) + it.activityLog).take(MAX_ACTIVITY_LOG)) }
+    }
+
+    fun clearActivityLog() {
+        _uiState.update { it.copy(activityLog = emptyList()) }
     }
 
     fun registerUsbReceiver(): BroadcastReceiver {
@@ -147,12 +216,6 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
         if (next) hapticTap()
     }
 
-    fun navigateTo(route: ActiveRoute) {
-        if (route != ActiveRoute.DASHBOARD && _uiState.value.activeDrive == null) return
-        hapticTap()
-        _uiState.update { it.copy(activeRoute = route) }
-    }
-
     fun openDeviceSheet() {
         hapticTap()
         refreshUsbDevices(autoConnectIfPermitted = false)
@@ -165,10 +228,6 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun dismissStatusNotice() {
         _uiState.update { it.copy(statusNotice = null) }
-    }
-
-    fun consumeSnackbarMessage() {
-        _uiState.update { it.copy(snackbarMessage = null) }
     }
 
     fun requestDestructiveAction(action: DestructiveAction) {
@@ -346,7 +405,8 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                 activeDrive = null,
                 isEjected = true,
                 ejectedDeviceName = currentDriveName,
-                activeRoute = ActiveRoute.DASHBOARD,
+                lastMode = RunningMode.IDLE,
+                lastResult = null,
                 deviceSheetOpen = false,
                 pendingDestructiveAction = null,
                 pendingFullScanConfirm = false,
@@ -362,7 +422,6 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                 sectors = List(TOTAL_CELLS) { SectorState.UNSCANNED },
                 scsiLogs = emptyList(),
                 statusNotice = "Drive released. Check Android File Manager.",
-                snackbarMessage = "Drive released. Check Android File Manager.",
             )
         }
         refreshUsbDevices(autoConnectIfPermitted = false)
@@ -439,7 +498,8 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                 activeDrive = null,
                 isEjected = false,
                 ejectedDeviceName = null,
-                activeRoute = ActiveRoute.DASHBOARD,
+                lastMode = RunningMode.IDLE,
+                lastResult = null,
                 deviceSheetOpen = false,
                 pendingDestructiveAction = null,
                 pendingFullScanConfirm = false,
@@ -486,7 +546,6 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                 it.copy(
                     taskTitle = "Probing USB Mass Storage...",
                     statusNotice = null,
-                    snackbarMessage = null,
                 )
             }
 
@@ -502,7 +561,8 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                         activeDrive = probe.info,
                         isEjected = false,
                         ejectedDeviceName = null,
-                        activeRoute = ActiveRoute.DASHBOARD,
+                        lastMode = RunningMode.IDLE,
+                        lastResult = null,
                         runningMode = RunningMode.IDLE,
                         taskTitle = "Ready for Surface Scan",
                         progress = 0f,
@@ -529,6 +589,11 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    /** Applies an operation's final state and keeps its notice as that operation's result. */
+    private fun finishOperation(transform: (UsbRepairUiState) -> UsbRepairUiState) {
+        _uiState.update { current -> transform(current).let { it.copy(lastResult = it.statusNotice) } }
+    }
+
     fun startQuickScan() {
         val drive = _uiState.value.activeDrive ?: return
         val driver = activeDriver ?: return
@@ -543,7 +608,8 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
             val spark = mutableListOf<Float>()
             _uiState.update {
                 it.copy(
-                    activeRoute = ActiveRoute.DASHBOARD,
+                    lastMode = RunningMode.SCAN,
+                    lastResult = null,
                     runningMode = RunningMode.SCAN,
                     taskTitle = "Quick Scan (100 samples)",
                     progress = 0f,
@@ -578,7 +644,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
             lastBadRanges = report.badRanges
             hapticComplete()
             val badCount = report.cells.count { it == SectorState.BAD }
-            _uiState.update {
+            finishOperation {
                 it.copy(
                     runningMode = RunningMode.IDLE,
                     taskTitle = if (report.completed) "Quick Scan Complete (100 samples)" else "Quick Scan Aborted",
@@ -611,7 +677,8 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
 
             _uiState.update {
                 it.copy(
-                    activeRoute = ActiveRoute.DASHBOARD,
+                    lastMode = RunningMode.SCAN,
+                    lastResult = null,
                     runningMode = RunningMode.SCAN,
                     taskTitle = "Full Scan (All LBAs)",
                     progress = 0f,
@@ -646,7 +713,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
             if (!isActive) return@launch
             lastBadRanges = report.badRanges
             hapticComplete()
-            _uiState.update {
+            finishOperation {
                 it.copy(
                     runningMode = RunningMode.IDLE,
                     taskTitle = if (report.completed) "Full Scan Complete" else "Full Scan Aborted",
@@ -700,7 +767,8 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
 
             _uiState.update {
                 it.copy(
-                    activeRoute = ActiveRoute.DASHBOARD,
+                    lastMode = RunningMode.REPAIR,
+                    lastResult = null,
                     runningMode = RunningMode.REPAIR,
                     taskTitle = "Zero-Fill & Verify Repair",
                     progress = 0f,
@@ -728,7 +796,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
             }.toSet()
             lastBadRanges = report.failedRanges
             hapticComplete()
-            _uiState.update { state ->
+            finishOperation { state ->
                 state.copy(
                     runningMode = RunningMode.IDLE,
                     taskTitle = if (report.failedRanges.isEmpty()) "Bad Sectors Reallocated" else "Repair Partial",
@@ -759,7 +827,8 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
         val sectors = MutableList(TOTAL_CELLS) { SectorState.UNSCANNED }
         _uiState.update {
             it.copy(
-                activeRoute = ActiveRoute.DASHBOARD,
+                lastMode = RunningMode.FORMAT,
+                lastResult = null,
                 runningMode = RunningMode.FORMAT,
                 taskTitle = "Preparing FAT32 Format",
                 progress = 0f,
@@ -805,7 +874,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                 lastBadRanges = emptyList()
                 val updatedPartTable = driver.readPartitionTable(drive.blockSize)
                 hapticComplete()
-                _uiState.update { state ->
+                finishOperation { state ->
                     state.copy(
                         runningMode = RunningMode.IDLE,
                         taskTitle = "FAT32 Format Complete",
@@ -822,7 +891,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 }
             }.onFailure { err ->
-                _uiState.update {
+                finishOperation {
                     it.copy(
                         runningMode = RunningMode.IDLE,
                         taskTitle = "Format Failed",
@@ -837,7 +906,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
         hapticHeavy()
         activeTaskJob?.cancel()
         activeTaskJob = null
-        _uiState.update {
+        finishOperation {
             it.copy(
                 runningMode = RunningMode.IDLE,
                 taskTitle = "Operation Cancelled",
