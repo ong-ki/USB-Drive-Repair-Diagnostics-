@@ -155,10 +155,12 @@ class UsbHostController(private val context: Context) {
         }
 
         val driver = ScsiBotDriver(
-            connection = connection,
-            usbInterface = endpoints.usbInterface,
-            bulkIn = endpoints.bulkIn,
-            bulkOut = endpoints.bulkOut,
+            UsbBulkTransport(
+                connection = connection,
+                usbInterface = endpoints.usbInterface,
+                endpointIn = endpoints.bulkIn,
+                endpointOut = endpoints.bulkOut,
+            ),
         )
 
         val logs = mutableListOf<ScsiLogEntry>()
@@ -181,12 +183,9 @@ class UsbHostController(private val context: Context) {
             timestamp = nowTimestamp(),
         )
 
-        // Initial TEST UNIT READY often returns UNIT ATTENTION on fresh attach; clear via REQUEST SENSE.
-        var tur = driver.testUnitReady()
-        if (!tur.passed) {
-            driver.requestSense()
-            tur = driver.testUnitReady()
-        }
+        // Freshly attached drives report UNIT ATTENTION / BECOMING READY for a few commands;
+        // poll TEST UNIT READY (clearing sense each time) until the medium is ready.
+        val (tur, turSense) = driver.waitUntilReady()
         logs += ScsiLogEntry(
             id = nextLogId(),
             command = "TEST UNIT READY (0x00)",
@@ -194,19 +193,27 @@ class UsbHostController(private val context: Context) {
             cswStatus = tur.cswStatusLabel,
             passed = tur.passed,
             rawHex = if (tur.passed) "CSW OK (residue=${tur.dataResidue}B)" else (tur.errorMessage ?: "CHECK CONDITION"),
-            parsed = if (tur.passed) "Media Ready · ${tur.elapsedMs} ms" else "Unit not ready",
+            parsed = if (tur.passed) "Media Ready · ${tur.elapsedMs} ms" else "Unit not ready · ${turSense?.summary ?: "no sense"}",
             timestamp = nowTimestamp(),
         )
 
-        val capacity = driver.readCapacity10()
+        val capacity = driver.readCapacity()
+        // A drive that can't report capacity stays connected (SCSI console still works) but the
+        // failure reason is logged so the user knows why scan/format are unavailable.
+        val capacityFailure = if (!capacity.raw.passed || capacity.totalBlocks <= 0L) {
+            val sense = driver.requestSense()
+            if (sense.senseKey != 0xFF) sense.summary else (capacity.raw.errorMessage ?: capacity.raw.cswStatusLabel)
+        } else {
+            null
+        }
         logs += ScsiLogEntry(
             id = nextLogId(),
-            command = "READ CAPACITY(10) (0x25)",
+            command = if (capacity.raw.cdb[0] == 0x9E.toByte()) "READ CAPACITY(16) (0x9E)" else "READ CAPACITY(10) (0x25)",
             cdbHex = capacity.raw.cdb.toHexString(),
             cswStatus = capacity.raw.cswStatusLabel,
             passed = capacity.raw.passed,
             rawHex = capacity.raw.data.toHexString(8),
-            parsed = "Last LBA: %,d · Block: %d B · Total: %s".format(
+            parsed = capacityFailure?.let { "Capacity unavailable · $it" } ?: "Last LBA: %,d · Block: %d B · Total: %s".format(
                 Locale.US,
                 capacity.lastLba,
                 capacity.blockSize,

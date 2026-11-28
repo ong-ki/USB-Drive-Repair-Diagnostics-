@@ -1,8 +1,5 @@
 package com.usbrepair.diagnostics.usb
 
-import android.hardware.usb.UsbDeviceConnection
-import android.hardware.usb.UsbEndpoint
-import android.hardware.usb.UsbInterface
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -17,11 +14,15 @@ data class ScsiTransferResult(
     val dataResidue: Int,
     val elapsedMs: Long,
     val errorMessage: String? = null,
+    /** Number of data-stage bytes actually moved over the bulk pipe. */
+    val bytesTransferred: Int = 0,
 ) {
     val passed: Boolean get() = errorMessage == null && cswStatus == 0
 
     val cswStatusLabel: String
         get() = when {
+            errorMessage != null && cswStatus == 0 -> "SHORT TRANSFER"
+            errorMessage != null && cswStatus == 1 -> "CHECK CONDITION (0x01)"
             errorMessage != null -> "TRANSPORT ERR"
             cswStatus == 0 -> "PASSED (0x00)"
             cswStatus == 1 -> "CHECK CONDITION (0x01)"
@@ -52,7 +53,22 @@ data class SenseData(
     val ascq: Int,
     val description: String,
     val raw: ScsiTransferResult,
-)
+) {
+    val isWriteProtected: Boolean get() = senseKey == 0x07 && asc == 0x27
+    val isMediumNotPresent: Boolean get() = senseKey == 0x02 && asc == 0x3A
+    val isTransient: Boolean
+        get() = senseKey == 0x06 || (senseKey == 0x02 && asc == 0x04) || senseKey == 0x0B
+
+    val summary: String
+        get() = when {
+            isWriteProtected -> "Write-protected (DATA PROTECT 27h)"
+            isMediumNotPresent -> "Medium not present (NOT READY 3Ah)"
+            senseKey == 0x03 && asc == 0x11 -> "Unrecovered read error (MEDIUM ERROR 11h)"
+            senseKey == 0x03 && asc == 0x0C -> "Write error (MEDIUM ERROR 0Ch)"
+            senseKey == 0x05 && asc == 0x21 -> "LBA out of range (ILLEGAL REQUEST 21h)"
+            else -> String.format(Locale.US, "%s · ASC 0x%02X · ASCQ 0x%02X", description, asc, ascq)
+        }
+}
 
 data class PartitionTableInfo(
     val scheme: String,
@@ -82,14 +98,27 @@ data class MbrParseResult(
 )
 
 /**
- * Native Android USB Mass Storage Bulk-Only Transport (BOT) SCSI driver
- * built directly on UsbDeviceConnection / UsbInterface / UsbEndpoint bulkTransfer.
+ * Raw bulk pipe used by [ScsiBotDriver]. The Android implementation is [UsbBulkTransport];
+ * unit tests plug in a simulated Bulk-Only device.
+ *
+ * bulkIn / bulkOut return the number of bytes transferred, or a negative value on
+ * stall / timeout / disconnect (same contract as UsbDeviceConnection.bulkTransfer).
+ */
+interface BulkTransport : Closeable {
+    val maxPacketIn: Int
+    val maxPacketOut: Int
+    fun bulkIn(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int
+    fun bulkOut(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int
+    fun clearHalt(directionIn: Boolean)
+    fun bulkOnlyMassStorageReset()
+}
+
+/**
+ * USB Mass Storage Bulk-Only Transport (BOT) SCSI driver.
+ * Implements CBW -> Data -> CSW with the error-recovery rules of the BOT 1.0 spec (§5.3, §6.7).
  */
 class ScsiBotDriver(
-    private val connection: UsbDeviceConnection,
-    private val usbInterface: UsbInterface,
-    val bulkIn: UsbEndpoint,
-    val bulkOut: UsbEndpoint,
+    private val transport: BulkTransport,
     private val lun: Byte = 0,
 ) : Closeable {
 
@@ -110,13 +139,14 @@ class ScsiBotDriver(
         const val CSW_SIZE = 13
         const val FLAG_DATA_IN = 0x80.toByte()
         const val FLAG_DATA_OUT = 0x00.toByte()
-        private const val MAX_CHUNK_BYTES = 16384
 
-        private const val REQ_TYPE_CLASS_IFACE_OUT = 0x21
-        private const val REQ_TYPE_STD_ENDPOINT_OUT = 0x02
-        private const val REQ_BOT_RESET = 0xFF
-        private const val REQ_CLEAR_FEATURE = 0x01
-        private const val FEATURE_ENDPOINT_HALT = 0x00
+        /** Max bytes per single bulkTransfer call (Android < 9 hard limit is 16 KB). */
+        const val MAX_CHUNK_BYTES = 16384
+
+        /** Largest transfer issued per READ/WRITE command. */
+        const val MAX_TRANSFER_BYTES = 128 * 1024
+
+        private const val MAX_LBA_32 = 0xFFFFFFFFL
 
         fun buildCbw(
             tag: Int,
@@ -158,6 +188,13 @@ class ScsiBotDriver(
             return ParsedCsw(sig, tag, residue, status, outcome)
         }
 
+        /** True when [buf] holds a 13-byte CSW for [tag] at [offset]. */
+        internal fun looksLikeCsw(buf: ByteArray, offset: Int, length: Int, tag: Int): Boolean {
+            if (length != CSW_SIZE || offset + CSW_SIZE > buf.size) return false
+            val bb = ByteBuffer.wrap(buf, offset, CSW_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+            return bb.int == CSW_SIGNATURE_LE && bb.int == tag
+        }
+
         fun parseMbrSector(mbr: ByteArray, blockSize: Int = 512): MbrParseResult {
             if (mbr.size < 512) {
                 return MbrParseResult(hasBootSignature = false, isGptProtective = false, partitions = emptyList())
@@ -196,16 +233,40 @@ class ScsiBotDriver(
             )
         }
 
-        fun buildRead10Cdb(lba: Long, blockCount: Int): ByteArray {
+        fun buildRead10Cdb(lba: Long, blockCount: Int): ByteArray = buildRw10Cdb(0x28, lba, blockCount)
+
+        /** READ(10)=0x28, WRITE(10)=0x2A, VERIFY(10)=0x2F. */
+        fun buildRw10Cdb(opcode: Int, lba: Long, blockCount: Int): ByteArray {
             val clampedCount = blockCount.coerceIn(1, 0xFFFF)
             return ByteBuffer.allocate(10).order(ByteOrder.BIG_ENDIAN).apply {
-                put(0x28.toByte())
+                put(opcode.toByte())
                 put(0x00.toByte())
-                putInt((lba and 0xFFFFFFFFL).toInt())
+                putInt((lba and MAX_LBA_32).toInt())
                 put(0x00.toByte())
                 putShort(clampedCount.toShort())
                 put(0x00.toByte())
             }.array()
+        }
+
+        /** READ(16)=0x88, WRITE(16)=0x8A, VERIFY(16)=0x8F. */
+        fun buildRw16Cdb(opcode: Int, lba: Long, blockCount: Int): ByteArray =
+            ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN).apply {
+                put(opcode.toByte())
+                put(0x00.toByte())
+                putLong(lba)
+                putInt(blockCount)
+                put(0x00.toByte())
+                put(0x00.toByte())
+            }.array()
+
+        /** Picks the 10- or 16-byte CDB form depending on whether the range fits in 32-bit LBAs. */
+        fun buildRwCdb(op10: Int, op16: Int, lba: Long, blockCount: Int): ByteArray {
+            val lastLba = lba + blockCount - 1
+            return if (lastLba <= MAX_LBA_32 && blockCount <= 0xFFFF) {
+                buildRw10Cdb(op10, lba, blockCount)
+            } else {
+                buildRw16Cdb(op16, lba, blockCount)
+            }
         }
 
         internal fun mbrPartitionTypeLabel(type: Int): String = when (type) {
@@ -218,34 +279,52 @@ class ScsiBotDriver(
             0xEF -> "EFI System (0xEF)"
             else -> String.format(Locale.US, "Type 0x%02X", type)
         }
-    }
 
-    fun bulkOnlyReset() {
-        synchronized(ioLock) {
-            connection.controlTransfer(
-                REQ_TYPE_CLASS_IFACE_OUT,
-                REQ_BOT_RESET,
-                0,
-                usbInterface.id,
-                null,
-                0,
-                2000,
-            )
-            clearEndpointHalt(bulkIn)
-            clearEndpointHalt(bulkOut)
+        fun parseSense(raw: ScsiTransferResult): SenseData {
+            val d = raw.data
+            if (!raw.passed || d.size < 8) {
+                return SenseData(0xFF, 0, 0, "Sense unavailable", raw)
+            }
+            val responseCode = d[0].toInt() and 0x7F
+            val (key, asc, ascq) = if (responseCode == 0x72 || responseCode == 0x73) {
+                // Descriptor format
+                Triple(d[1].toInt() and 0x0F, d[2].toInt() and 0xFF, d[3].toInt() and 0xFF)
+            } else {
+                // Fixed format (0x70 / 0x71)
+                Triple(
+                    d[2].toInt() and 0x0F,
+                    if (d.size > 12) d[12].toInt() and 0xFF else 0,
+                    if (d.size > 13) d[13].toInt() and 0xFF else 0,
+                )
+            }
+            val desc = when (key) {
+                0x00 -> "NO SENSE"
+                0x01 -> "RECOVERED ERROR"
+                0x02 -> "NOT READY"
+                0x03 -> "MEDIUM ERROR"
+                0x04 -> "HARDWARE ERROR"
+                0x05 -> "ILLEGAL REQUEST"
+                0x06 -> "UNIT ATTENTION"
+                0x07 -> "DATA PROTECT"
+                0x0B -> "ABORTED COMMAND"
+                else -> String.format(Locale.US, "KEY 0x%02X", key)
+            }
+            return SenseData(key, asc, ascq, desc, raw)
         }
     }
 
-    private fun clearEndpointHalt(endpoint: UsbEndpoint) {
-        connection.controlTransfer(
-            REQ_TYPE_STD_ENDPOINT_OUT,
-            REQ_CLEAR_FEATURE,
-            FEATURE_ENDPOINT_HALT,
-            endpoint.address,
-            null,
-            0,
-            1000,
-        )
+    val isClosed: Boolean get() = closed
+
+    /** BOT Reset Recovery: Bulk-Only Mass Storage Reset + CLEAR_FEATURE(HALT) on both pipes. */
+    fun bulkOnlyReset() {
+        synchronized(ioLock) { resetRecoveryLocked() }
+    }
+
+    private fun resetRecoveryLocked() {
+        if (closed) return
+        runCatching { transport.bulkOnlyMassStorageReset() }
+        runCatching { transport.clearHalt(directionIn = true) }
+        runCatching { transport.clearHalt(directionIn = false) }
     }
 
     fun executeScsi(
@@ -254,121 +333,135 @@ class ScsiBotDriver(
         directionIn: Boolean,
         writeData: ByteArray? = null,
         timeoutMs: Int = 5000,
+    ): ScsiTransferResult = transfer(cdb, dataLength, directionIn, writeData, null, requireFullTransfer = false, timeoutMs = timeoutMs)
+
+    /**
+     * Core BOT transaction.
+     *
+     * @param scratch when non-null (data-in only) the payload is streamed through this buffer and
+     *                discarded, so surface scans don't allocate per command.
+     * @param requireFullTransfer flag a short data stage as an error (used for READ/WRITE).
+     */
+    private fun transfer(
+        cdb: ByteArray,
+        dataLength: Int,
+        directionIn: Boolean,
+        writeData: ByteArray?,
+        scratch: ByteArray?,
+        requireFullTransfer: Boolean,
+        timeoutMs: Int,
     ): ScsiTransferResult = synchronized(ioLock) {
         val startNs = System.nanoTime()
-        if (closed) {
-            return@synchronized ScsiTransferResult(
-                cdb = cdb,
-                data = ByteArray(0),
-                cswStatus = -1,
-                dataResidue = dataLength,
-                elapsedMs = 0L,
-                errorMessage = "USB device disconnected",
-            )
-        }
+        fun fail(msg: String, data: ByteArray = ByteArray(0), status: Int = -1, residue: Int = dataLength, moved: Int = 0) =
+            ScsiTransferResult(cdb, data, status, residue, elapsedSince(startNs), msg, moved)
+
+        if (closed) return@synchronized fail("USB device disconnected")
+
         val tag = tagCounter.getAndIncrement()
         val cbw = buildCbw(tag, dataLength, directionIn, lun, cdb)
 
-        val cbwSent = connection.bulkTransfer(bulkOut, cbw, cbw.size, timeoutMs)
+        val cbwSent = transport.bulkOut(cbw, 0, cbw.size, timeoutMs)
         if (cbwSent != CBW_SIZE) {
-            if (!closed) bulkOnlyReset()
-            return@synchronized ScsiTransferResult(
-                cdb = cdb,
-                data = ByteArray(0),
-                cswStatus = -1,
-                dataResidue = dataLength,
-                elapsedMs = elapsedSince(startNs),
-                errorMessage = "CBW bulkTransfer OUT failed (sent=$cbwSent)",
-            )
+            resetRecoveryLocked()
+            return@synchronized fail("CBW bulkTransfer OUT failed (sent=$cbwSent)")
         }
 
-        val payload = if (directionIn && dataLength > 0) ByteArray(dataLength) else ByteArray(0)
+        val keepData = directionIn && dataLength > 0 && scratch == null
+        val payload = if (keepData) ByteArray(dataLength) else ByteArray(0)
+        var moved = 0
         var dataStalled = false
+        var earlyCsw: ByteArray? = null
 
         if (dataLength > 0) {
             if (directionIn) {
-                var offset = 0
-                val chunkBuf = ByteArray(minOf(dataLength, MAX_CHUNK_BYTES))
-                while (offset < dataLength && !closed) {
-                    val toRead = minOf(chunkBuf.size, dataLength - offset)
-                    val read = connection.bulkTransfer(bulkIn, chunkBuf, toRead, timeoutMs)
+                val target = scratch ?: payload
+                val chunkCap = if (scratch != null) {
+                    // Keep chunks a multiple of the max packet size so we never ask for a partial packet.
+                    val mps = transport.maxPacketIn.coerceAtLeast(64)
+                    ((scratch.size.coerceAtMost(MAX_CHUNK_BYTES) / mps) * mps).coerceAtLeast(mps)
+                } else {
+                    MAX_CHUNK_BYTES
+                }
+                while (moved < dataLength && !closed) {
+                    val toRead = minOf(chunkCap, dataLength - moved)
+                    val off = if (scratch != null) 0 else moved
+                    if (scratch != null && scratch.size < toRead) break
+                    val read = transport.bulkIn(target, off, toRead, timeoutMs)
                     if (read < 0) {
-                        if (!closed) clearEndpointHalt(bulkIn)
+                        // Data-stage STALL (or timeout): clear the halt, then go read the CSW (BOT §6.7.2).
+                        if (!closed) runCatching { transport.clearHalt(directionIn = true) }
                         dataStalled = true
                         break
                     }
-                    System.arraycopy(chunkBuf, 0, payload, offset, read)
-                    offset += read
-                    if (read < toRead) break
+                    if (read == CSW_SIZE && toRead != CSW_SIZE && looksLikeCsw(target, off, read, tag)) {
+                        // Device ended the data stage early and the CSW arrived in its place.
+                        earlyCsw = target.copyOfRange(off, off + CSW_SIZE)
+                        if (scratch == null) java.util.Arrays.fill(payload, off, off + CSW_SIZE, 0)
+                        break
+                    }
+                    moved += read
+                    if (read < toRead) break // short packet terminates the data stage
                 }
             } else {
                 val src = writeData ?: ByteArray(dataLength)
-                var offset = 0
-                val chunkBuf = ByteArray(minOf(dataLength, MAX_CHUNK_BYTES))
-                while (offset < dataLength && !closed) {
-                    val toWrite = minOf(chunkBuf.size, dataLength - offset)
-                    System.arraycopy(src, offset, chunkBuf, 0, toWrite)
-                    val written = connection.bulkTransfer(bulkOut, chunkBuf, toWrite, timeoutMs)
+                while (moved < dataLength && !closed) {
+                    val toWrite = minOf(MAX_CHUNK_BYTES, dataLength - moved)
+                    val written = transport.bulkOut(src, moved, toWrite, timeoutMs)
                     if (written < 0) {
-                        if (!closed) clearEndpointHalt(bulkOut)
+                        if (!closed) runCatching { transport.clearHalt(directionIn = false) }
                         dataStalled = true
                         break
                     }
-                    offset += written
+                    moved += written
                     if (written < toWrite) break
                 }
             }
         }
 
-        if (closed) {
-            return@synchronized ScsiTransferResult(
-                cdb = cdb,
-                data = payload,
-                cswStatus = -1,
-                dataResidue = dataLength,
-                elapsedMs = elapsedSince(startNs),
-                errorMessage = "USB device disconnected during transfer",
-            )
+        if (closed) return@synchronized fail("USB device disconnected during transfer", payload, moved = moved)
+
+        val csw = earlyCsw ?: run {
+            val buf = ByteArray(CSW_SIZE)
+            var cswRead = transport.bulkIn(buf, 0, CSW_SIZE, timeoutMs)
+            if (cswRead != CSW_SIZE && !closed) {
+                // CSW STALL: clear halt and retry once (BOT §5.3.3, Fig. 2).
+                runCatching { transport.clearHalt(directionIn = true) }
+                cswRead = transport.bulkIn(buf, 0, CSW_SIZE, timeoutMs)
+            }
+            if (cswRead != CSW_SIZE) null else buf
         }
 
-        val csw = ByteArray(CSW_SIZE)
-        var cswRead = connection.bulkTransfer(bulkIn, csw, csw.size, timeoutMs)
-        if (cswRead != CSW_SIZE && !closed) {
-            clearEndpointHalt(bulkIn)
-            cswRead = connection.bulkTransfer(bulkIn, csw, csw.size, timeoutMs)
-        }
-
-        if (cswRead != CSW_SIZE) {
-            if (!closed) bulkOnlyReset()
-            return@synchronized ScsiTransferResult(
-                cdb = cdb,
-                data = payload,
-                cswStatus = -1,
-                dataResidue = dataLength,
-                elapsedMs = elapsedSince(startNs),
-                errorMessage = "CSW read failed (read=$cswRead, dataStalled=$dataStalled)",
-            )
+        if (csw == null) {
+            resetRecoveryLocked()
+            return@synchronized fail("CSW read failed (dataStalled=$dataStalled)", payload, moved = moved)
         }
 
         val parsed = parseCsw(csw, expectedTag = tag)
         if (parsed.outcome == CswOutcome.INVALID || parsed.outcome == CswOutcome.PHASE_ERROR) {
-            if (!closed) bulkOnlyReset()
-            return@synchronized ScsiTransferResult(
-                cdb = cdb,
-                data = payload,
-                cswStatus = parsed.status,
-                dataResidue = parsed.dataResidue,
-                elapsedMs = elapsedSince(startNs),
-                errorMessage = "CSW mismatch or phase error (sig=0x${parsed.signature.toUInt().toString(16)}, status=${parsed.status})",
+            resetRecoveryLocked()
+            return@synchronized fail(
+                "CSW mismatch or phase error (sig=0x${parsed.signature.toUInt().toString(16)}, status=${parsed.status})",
+                payload,
+                status = if (parsed.outcome == CswOutcome.PHASE_ERROR) 2 else -1,
+                residue = parsed.dataResidue,
+                moved = moved,
             )
         }
 
+        val shortTransfer = requireFullTransfer && parsed.outcome == CswOutcome.PASSED &&
+            (moved < dataLength || parsed.dataResidue != 0)
         ScsiTransferResult(
             cdb = cdb,
             data = payload,
             cswStatus = parsed.status,
             dataResidue = parsed.dataResidue,
             elapsedMs = elapsedSince(startNs),
+            errorMessage = if (shortTransfer) {
+                "Short data transfer ($moved of $dataLength bytes, residue=${parsed.dataResidue})"
+            } else {
+                null
+            },
+            bytesTransferred = moved,
         )
     }
 
@@ -376,15 +469,18 @@ class ScsiBotDriver(
         val cdb = byteArrayOf(0x12, 0x00, 0x00, 0x00, 0x24, 0x00)
         val res = executeScsi(cdb, dataLength = 36, directionIn = true)
         val d = res.data
-        if (!res.passed || d.size < 36) {
+        if (!res.passed || res.bytesTransferred < 8) {
             return InquiryData(0, true, "Unknown", "USB Mass Storage", "", res)
         }
         val peripheralType = d[0].toInt() and 0x1F
         val removable = (d[1].toInt() and 0x80) != 0
-        val vendor = String(d, 8, 8, StandardCharsets.US_ASCII).trim()
-        val product = String(d, 16, 16, StandardCharsets.US_ASCII).trim()
-        val rev = String(d, 32, 4, StandardCharsets.US_ASCII).trim()
-        return InquiryData(peripheralType, removable, vendor, product, rev, res)
+        fun ascii(off: Int, len: Int): String =
+            if (res.bytesTransferred >= off + len) {
+                String(d, off, len, StandardCharsets.US_ASCII).replace('\u0000', ' ').trim()
+            } else {
+                ""
+            }
+        return InquiryData(peripheralType, removable, ascii(8, 8), ascii(16, 16), ascii(32, 4), res)
     }
 
     fun testUnitReady(): ScsiTransferResult {
@@ -392,34 +488,38 @@ class ScsiBotDriver(
         return executeScsi(cdb, dataLength = 0, directionIn = true)
     }
 
+    /**
+     * Polls TEST UNIT READY until the unit is ready, clearing UNIT ATTENTION / BECOMING READY
+     * conditions via REQUEST SENSE. Freshly attached flash drives commonly need 2-5 tries.
+     */
+    fun waitUntilReady(maxAttempts: Int = 8, retryDelayMs: Long = 250L): Pair<ScsiTransferResult, SenseData?> {
+        var lastSense: SenseData? = null
+        var tur = testUnitReady()
+        var attempt = 1
+        while (!tur.passed && attempt < maxAttempts && !closed) {
+            lastSense = requestSense()
+            if (lastSense.isMediumNotPresent) break
+            if (!lastSense.isTransient && lastSense.senseKey != 0xFF) {
+                // Non-transient error; one more try is enough.
+                if (attempt >= 2) break
+            }
+            if (retryDelayMs > 0) Thread.sleep(retryDelayMs)
+            tur = testUnitReady()
+            attempt++
+        }
+        return tur to if (tur.passed) null else lastSense
+    }
+
     fun requestSense(): SenseData {
         val cdb = byteArrayOf(0x03, 0x00, 0x00, 0x00, 0x12, 0x00)
         val res = executeScsi(cdb, dataLength = 18, directionIn = true)
-        if (!res.passed || res.data.size < 14) {
-            return SenseData(0xFF, 0, 0, "Sense unavailable", res)
-        }
-        val key = res.data[2].toInt() and 0x0F
-        val asc = res.data[12].toInt() and 0xFF
-        val ascq = res.data[13].toInt() and 0xFF
-        val desc = when (key) {
-            0x00 -> "NO SENSE"
-            0x01 -> "RECOVERED ERROR"
-            0x02 -> "NOT READY"
-            0x03 -> "MEDIUM ERROR"
-            0x04 -> "HARDWARE ERROR"
-            0x05 -> "ILLEGAL REQUEST"
-            0x06 -> "UNIT ATTENTION"
-            0x07 -> "DATA PROTECT"
-            0x0B -> "ABORTED COMMAND"
-            else -> "KEY 0x%02X".format(Locale.US, key)
-        }
-        return SenseData(key, asc, ascq, desc, res)
+        return parseSense(res)
     }
 
     fun readCapacity10(): CapacityData {
         val cdb = byteArrayOf(0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
         val res = executeScsi(cdb, dataLength = 8, directionIn = true)
-        if (!res.passed || res.data.size < 8) {
+        if (!res.passed || res.bytesTransferred < 8) {
             return CapacityData(0L, 512, 0L, res)
         }
         val buf = ByteBuffer.wrap(res.data).order(ByteOrder.BIG_ENDIAN)
@@ -434,21 +534,62 @@ class ScsiBotDriver(
         )
     }
 
-    fun read10(lba: Long, blockCount: Int, blockSize: Int, timeoutMs: Int = 5000): ScsiTransferResult {
-        val clampedCount = blockCount.coerceIn(1, 0xFFFF)
-        val cdb = buildRead10Cdb(lba, clampedCount)
-        return executeScsi(
-            cdb = cdb,
-            dataLength = clampedCount * blockSize,
-            directionIn = true,
-            timeoutMs = timeoutMs,
-        )
+    /** SERVICE ACTION IN(16) / READ CAPACITY(16) for drives with more than 2^32 blocks. */
+    fun readCapacity16(): CapacityData {
+        val cdb = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN).apply {
+            put(0x9E.toByte())
+            put(0x10.toByte())
+            putLong(0L)
+            putInt(32)
+            put(0x00.toByte())
+            put(0x00.toByte())
+        }.array()
+        val res = executeScsi(cdb, dataLength = 32, directionIn = true)
+        if (!res.passed || res.bytesTransferred < 12) {
+            return CapacityData(0L, 512, 0L, res)
+        }
+        val buf = ByteBuffer.wrap(res.data).order(ByteOrder.BIG_ENDIAN)
+        val lastLba = buf.long
+        val blockSize = buf.int
+        val safeBlockSize = if (blockSize in 512..65536) blockSize else 512
+        return CapacityData(lastLba, safeBlockSize, lastLba + 1L, res)
     }
 
     /**
-     * Zero-allocation READ(10) designed for Full Surface Scan over millions of LBAs.
-     * Reuses caller-provided [scratchBuffer] (recommended >= 16 KB) and discards payload bytes
-     * while verifying complete Bulk-Only CBW -> Data -> CSW integrity.
+     * READ CAPACITY with retries (UNIT ATTENTION is common right after attach) and an automatic
+     * READ CAPACITY(16) upgrade when (10) reports 0xFFFFFFFF.
+     */
+    fun readCapacity(maxAttempts: Int = 3): CapacityData {
+        var cap = readCapacity10()
+        var attempt = 1
+        while (!cap.raw.passed && attempt < maxAttempts && !closed) {
+            val sense = requestSense()
+            if (sense.isMediumNotPresent) break
+            Thread.sleep(200L)
+            cap = readCapacity10()
+            attempt++
+        }
+        if (cap.raw.passed && cap.lastLba == MAX_LBA_32) {
+            val cap16 = readCapacity16()
+            if (cap16.raw.passed && cap16.totalBlocks > 0L) return cap16
+        }
+        return cap
+    }
+
+    fun readBlocks(lba: Long, blockCount: Int, blockSize: Int, timeoutMs: Int = 5000): ScsiTransferResult {
+        val count = blockCount.coerceAtLeast(1)
+        val cdb = buildRwCdb(0x28, 0x88, lba, count)
+        return transfer(cdb, count * blockSize, true, null, null, requireFullTransfer = true, timeoutMs = timeoutMs)
+    }
+
+    /** Back-compat alias for [readBlocks]. */
+    fun read10(lba: Long, blockCount: Int, blockSize: Int, timeoutMs: Int = 5000): ScsiTransferResult =
+        readBlocks(lba, blockCount, blockSize, timeoutMs)
+
+    /**
+     * Zero-allocation READ designed for Full Surface Scan over millions of LBAs.
+     * Streams the payload through caller-provided [scratchBuffer] (>= 16 KB recommended) and
+     * discards it while verifying the complete CBW -> Data -> CSW exchange.
      */
     fun read10Scan(
         lba: Long,
@@ -456,141 +597,29 @@ class ScsiBotDriver(
         blockSize: Int,
         scratchBuffer: ByteArray,
         timeoutMs: Int = 5000,
-    ): ScsiTransferResult = synchronized(ioLock) {
-        val startNs = System.nanoTime()
-        val clampedCount = blockCount.coerceIn(1, 0xFFFF)
-        val dataLength = clampedCount * blockSize
-        val cdb = buildRead10Cdb(lba, clampedCount)
-
-        if (closed) {
-            return@synchronized ScsiTransferResult(
-                cdb = cdb,
-                data = ByteArray(0),
-                cswStatus = -1,
-                dataResidue = dataLength,
-                elapsedMs = 0L,
-                errorMessage = "USB device disconnected",
-            )
-        }
-
-        val tag = tagCounter.getAndIncrement()
-        val cbw = buildCbw(tag, dataLength, directionIn = true, lun = lun, cdb = cdb)
-        val cbwSent = connection.bulkTransfer(bulkOut, cbw, cbw.size, timeoutMs)
-        if (cbwSent != CBW_SIZE) {
-            if (!closed) bulkOnlyReset()
-            return@synchronized ScsiTransferResult(
-                cdb = cdb,
-                data = ByteArray(0),
-                cswStatus = -1,
-                dataResidue = dataLength,
-                elapsedMs = elapsedSince(startNs),
-                errorMessage = "CBW bulkTransfer OUT failed (sent=$cbwSent)",
-            )
-        }
-
-        var remaining = dataLength
-        var dataStalled = false
-        val chunkCap = scratchBuffer.size.coerceAtMost(MAX_CHUNK_BYTES).coerceAtLeast(512)
-        while (remaining > 0 && !closed) {
-            val toRead = minOf(chunkCap, remaining)
-            val read = connection.bulkTransfer(bulkIn, scratchBuffer, toRead, timeoutMs)
-            if (read < 0) {
-                if (!closed) clearEndpointHalt(bulkIn)
-                dataStalled = true
-                break
-            }
-            remaining -= read
-            if (read < toRead) break
-        }
-
-        if (closed) {
-            return@synchronized ScsiTransferResult(
-                cdb = cdb,
-                data = ByteArray(0),
-                cswStatus = -1,
-                dataResidue = remaining,
-                elapsedMs = elapsedSince(startNs),
-                errorMessage = "USB device disconnected during scan",
-            )
-        }
-
-        val csw = ByteArray(CSW_SIZE)
-        var cswRead = connection.bulkTransfer(bulkIn, csw, csw.size, timeoutMs)
-        if (cswRead != CSW_SIZE && !closed) {
-            clearEndpointHalt(bulkIn)
-            cswRead = connection.bulkTransfer(bulkIn, csw, csw.size, timeoutMs)
-        }
-        if (cswRead != CSW_SIZE) {
-            if (!closed) bulkOnlyReset()
-            return@synchronized ScsiTransferResult(
-                cdb = cdb,
-                data = ByteArray(0),
-                cswStatus = -1,
-                dataResidue = remaining,
-                elapsedMs = elapsedSince(startNs),
-                errorMessage = "CSW read failed (read=$cswRead, dataStalled=$dataStalled)",
-            )
-        }
-
-        val parsed = parseCsw(csw, expectedTag = tag)
-        if (parsed.outcome == CswOutcome.INVALID || parsed.outcome == CswOutcome.PHASE_ERROR) {
-            if (!closed) bulkOnlyReset()
-            return@synchronized ScsiTransferResult(
-                cdb = cdb,
-                data = ByteArray(0),
-                cswStatus = parsed.status,
-                dataResidue = parsed.dataResidue,
-                elapsedMs = elapsedSince(startNs),
-                errorMessage = "CSW mismatch or phase error (status=${parsed.status})",
-            )
-        }
-
-        ScsiTransferResult(
-            cdb = cdb,
-            data = ByteArray(0),
-            cswStatus = parsed.status,
-            dataResidue = parsed.dataResidue,
-            elapsedMs = elapsedSince(startNs),
-        )
+    ): ScsiTransferResult {
+        val count = blockCount.coerceAtLeast(1)
+        val cdb = buildRwCdb(0x28, 0x88, lba, count)
+        return transfer(cdb, count * blockSize, true, null, scratchBuffer, requireFullTransfer = true, timeoutMs = timeoutMs)
     }
 
-    fun write10(lba: Long, data: ByteArray, blockSize: Int, timeoutMs: Int = 8000): ScsiTransferResult {
-        val blockCount = (data.size / blockSize).coerceAtLeast(1)
+    fun write10(lba: Long, data: ByteArray, blockSize: Int, timeoutMs: Int = 10000): ScsiTransferResult {
+        val blockCount = ((data.size + blockSize - 1) / blockSize).coerceAtLeast(1)
         val alignedLength = blockCount * blockSize
         val alignedData = if (data.size == alignedLength) data else data.copyOf(alignedLength)
-        val cdb = ByteBuffer.allocate(10).order(ByteOrder.BIG_ENDIAN).apply {
-            put(0x2A.toByte())
-            put(0x00.toByte())
-            putInt((lba and 0xFFFFFFFFL).toInt())
-            put(0x00.toByte())
-            putShort(blockCount.toShort())
-            put(0x00.toByte())
-        }.array()
-        return executeScsi(
-            cdb = cdb,
-            dataLength = alignedLength,
-            directionIn = false,
-            writeData = alignedData,
-            timeoutMs = timeoutMs,
-        )
+        val cdb = buildRwCdb(0x2A, 0x8A, lba, blockCount)
+        return transfer(cdb, alignedLength, false, alignedData, null, requireFullTransfer = true, timeoutMs = timeoutMs)
     }
 
-    fun verify10(lba: Long, blockCount: Int, timeoutMs: Int = 6000): ScsiTransferResult {
-        val clampedCount = blockCount.coerceIn(1, 0xFFFF)
-        val cdb = ByteBuffer.allocate(10).order(ByteOrder.BIG_ENDIAN).apply {
-            put(0x2F.toByte())
-            put(0x00.toByte())
-            putInt((lba and 0xFFFFFFFFL).toInt())
-            put(0x00.toByte())
-            putShort(clampedCount.toShort())
-            put(0x00.toByte())
-        }.array()
+    fun verify10(lba: Long, blockCount: Int, timeoutMs: Int = 8000): ScsiTransferResult {
+        val count = blockCount.coerceAtLeast(1)
+        val cdb = buildRwCdb(0x2F, 0x8F, lba, count)
         return executeScsi(cdb = cdb, dataLength = 0, directionIn = true, timeoutMs = timeoutMs)
     }
 
     fun synchronizeCache10(): ScsiTransferResult {
         val cdb = byteArrayOf(0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
-        return executeScsi(cdb = cdb, dataLength = 0, directionIn = true, timeoutMs = 8000)
+        return executeScsi(cdb = cdb, dataLength = 0, directionIn = true, timeoutMs = 15000)
     }
 
     fun startStopUnit(start: Boolean = false, loadEject: Boolean = true): ScsiTransferResult {
@@ -623,7 +652,7 @@ class ScsiBotDriver(
             0x00,
         )
         val res = executeScsi(cdb, dataLength = 512, directionIn = true, timeoutMs = 3000)
-        if (!res.passed || res.data.size < 362) return emptyList()
+        if (!res.passed || res.bytesTransferred < 362) return emptyList()
 
         val d = res.data
         val attrs = mutableListOf<SmartAttribute>()
@@ -718,8 +747,7 @@ class ScsiBotDriver(
 
     override fun close() {
         closed = true
-        runCatching { connection.releaseInterface(usbInterface) }
-        runCatching { connection.close() }
+        runCatching { transport.close() }
     }
 
     private fun elapsedSince(startNs: Long): Long =

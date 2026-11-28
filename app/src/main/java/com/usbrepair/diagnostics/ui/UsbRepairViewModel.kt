@@ -13,7 +13,9 @@ import android.os.VibratorManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.usbrepair.diagnostics.usb.ActiveRoute
+import com.usbrepair.diagnostics.usb.BadBlockRange
 import com.usbrepair.diagnostics.usb.DestructiveAction
+import com.usbrepair.diagnostics.usb.DriveScanner
 import com.usbrepair.diagnostics.usb.Fat32Formatter
 import com.usbrepair.diagnostics.usb.FlashZonePoint
 import com.usbrepair.diagnostics.usb.RunningMode
@@ -93,26 +95,6 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
 
     companion object {
         private const val TOTAL_CELLS = 100
-        private const val QUICK_SCAN_BLOCKS_PER_SAMPLE = 32 // 16 KB per Quick Scan sample
-        private const val FULL_SCAN_MAX_BATCH_BYTES = 65_536 // 64 KB (128 x 512B LBAs) per READ(10)
-        private const val SLOW_THRESHOLD_MS = 150L
-        private const val FULL_SCAN_UI_UPDATE_INTERVAL_MS = 120L
-
-        internal fun computeDynamicSpeedMbSec(totalBytesRead: Long, elapsedNs: Long): Double {
-            if (totalBytesRead <= 0L) return 0.0
-            val elapsedSec = (elapsedNs / 1_000_000_000.0).coerceAtLeast(0.001)
-            return (totalBytesRead / (1024.0 * 1024.0)) / elapsedSec
-        }
-
-        internal fun mergeSectorState(current: SectorState, incoming: SectorState): SectorState {
-            fun rank(state: SectorState): Int = when (state) {
-                SectorState.UNSCANNED -> 0
-                SectorState.OK -> 1
-                SectorState.SLOW -> 2
-                SectorState.BAD -> 3
-            }
-            return if (rank(incoming) >= rank(current)) incoming else current
-        }
     }
 
     private val controller = UsbHostController(application)
@@ -127,6 +109,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
     private var activeUsbDevice: UsbDevice? = null
     private var lastEjectedDevice: UsbDevice? = null
     private var activeTaskJob: Job? = null
+    private var lastBadRanges: List<BadBlockRange> = emptyList()
     private var releaseJob: Job? = null
     private var usbReceiver: BroadcastReceiver? = null
     private var usbSessionScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -336,6 +319,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
         if (currentDriver == null && currentConnection == null) return
 
         hapticHeavy()
+        lastBadRanges = emptyList()
         activeTaskJob?.cancel()
         activeTaskJob = null
         usbSessionScope.cancel()
@@ -424,6 +408,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun disconnectInternal(notice: String) {
+        lastBadRanges = emptyList()
         activeTaskJob?.cancel()
         activeTaskJob = null
         usbSessionScope.cancel()
@@ -475,6 +460,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun connectToDevice(device: UsbDevice, permissionGranted: Boolean) {
+        lastBadRanges = emptyList()
         activeTaskJob?.cancel()
         usbSessionScope.cancel()
         usbSessionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -554,12 +540,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
         hapticTap()
         activeTaskJob?.cancel()
         activeTaskJob = usbSessionScope.launch {
-            val sectors = MutableList(TOTAL_CELLS) { SectorState.UNSCANNED }
             val spark = mutableListOf<Float>()
-            val scanStartNs = System.nanoTime()
-            var totalBytesRead = 0L
-            var badBatches = 0
-
             _uiState.update {
                 it.copy(
                     activeRoute = ActiveRoute.DASHBOARD,
@@ -570,69 +551,46 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                     totalScanBlocks = drive.totalBlocks,
                     badLbaBatchCount = 0,
                     speedMbSec = 0.0,
-                    sectors = sectors.toList(),
+                    sectors = List(TOTAL_CELLS) { SectorState.UNSCANNED },
                     statusNotice = null,
                 )
             }
 
-            val chunkSpan = (drive.totalBlocks / TOTAL_CELLS).coerceAtLeast(1L)
-            for (cell in 0 until TOTAL_CELLS) {
-                if (!isActive) break
-                val startLba = (cell * chunkSpan).coerceAtMost((drive.totalBlocks - 1L).coerceAtLeast(0L))
-                val readBlocks = minOf(
-                    QUICK_SCAN_BLOCKS_PER_SAMPLE.toLong(),
-                    (drive.totalBlocks - startLba).coerceAtLeast(1L),
-                ).toInt()
-
-                val res = driver.read10(startLba, readBlocks, drive.blockSize)
-                if (!isActive) break
-
-                totalBytesRead += readBlocks.toLong() * drive.blockSize
-                val dynamicSpeed = computeDynamicSpeedMbSec(totalBytesRead, System.nanoTime() - scanStartNs)
-
-                val cellState = when {
-                    !res.passed -> {
-                        badBatches += 1
-                        driver.requestSense()
-                        triggerBadSectorPulse()
-                        SectorState.BAD
-                    }
-                    res.elapsedMs >= SLOW_THRESHOLD_MS -> SectorState.SLOW
-                    else -> SectorState.OK
-                }
-                sectors[cell] = cellState
-                spark += dynamicSpeed.toFloat()
+            val scanner = DriveScanner(driver, drive.totalBlocks, drive.blockSize, TOTAL_CELLS)
+            val report = scanner.quickScan(
+                isActive = { isActive },
+                onBadSector = ::triggerBadSectorPulse,
+            ) { snap ->
+                spark += snap.speedMbSec.toFloat()
                 if (spark.size > 10) spark.removeAt(0)
-
-                val pct = (cell + 1).toFloat() / TOTAL_CELLS
                 _uiState.update {
                     it.copy(
-                        progress = pct,
-                        currentLba = startLba,
-                        badLbaBatchCount = badBatches,
-                        speedMbSec = dynamicSpeed,
+                        progress = snap.progress,
+                        currentLba = snap.currentLba,
+                        badLbaBatchCount = snap.badBatches,
+                        speedMbSec = snap.speedMbSec,
                         sparkData = spark.toList(),
-                        sectors = sectors.toList(),
+                        sectors = snap.cells,
                     )
                 }
             }
-
-            if (isActive) {
-                hapticComplete()
-                val badCount = sectors.count { it == SectorState.BAD }
-                _uiState.update {
-                    it.copy(
-                        runningMode = RunningMode.IDLE,
-                        taskTitle = "Quick Scan Complete (100 samples)",
-                        progress = 1f,
-                        currentLba = drive.totalBlocks,
-                        statusNotice = if (badCount > 0) {
-                            "Quick Scan (100 samples) found $badCount unreadable LBA sample(s)."
-                        } else {
-                            "Quick Scan (100 samples) passed. Run Full Scan to verify every LBA."
-                        },
-                    )
-                }
+            if (!isActive) return@launch
+            lastBadRanges = report.badRanges
+            hapticComplete()
+            val badCount = report.cells.count { it == SectorState.BAD }
+            _uiState.update {
+                it.copy(
+                    runningMode = RunningMode.IDLE,
+                    taskTitle = if (report.completed) "Quick Scan Complete (100 samples)" else "Quick Scan Aborted",
+                    progress = if (report.completed) 1f else it.progress,
+                    currentLba = if (report.completed) drive.totalBlocks else it.currentLba,
+                    sectors = report.cells,
+                    statusNotice = when {
+                        report.abortReason != null -> "Quick Scan aborted: ${report.abortReason}."
+                        badCount > 0 -> "Quick Scan (100 samples) found $badCount unreadable LBA sample(s). Run Full Scan to locate all bad sectors."
+                        else -> "Quick Scan (100 samples) passed. Run Full Scan to verify every LBA."
+                    },
+                )
             }
         }
     }
@@ -648,18 +606,8 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
         hapticTap()
         activeTaskJob?.cancel()
         activeTaskJob = usbSessionScope.launch {
-            val sectors = MutableList(TOTAL_CELLS) { SectorState.UNSCANNED }
             val spark = mutableListOf<Float>()
             val totalBlocks = drive.totalBlocks
-            val blockSize = drive.blockSize.coerceAtLeast(512)
-            val batchBlocks = (FULL_SCAN_MAX_BATCH_BYTES / blockSize).coerceIn(1, 256)
-            val scratchBuf = ByteArray(16_384)
-
-            val scanStartNs = System.nanoTime()
-            var totalBytesRead = 0L
-            var badBatches = 0
-            var lastUiEmitMs = 0L
-            var lba = 0L
 
             _uiState.update {
                 it.copy(
@@ -672,82 +620,58 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                     badLbaBatchCount = 0,
                     speedMbSec = 0.0,
                     sparkData = listOf(0f, 0f, 0f, 0f, 0f, 0f),
-                    sectors = sectors.toList(),
+                    sectors = List(TOTAL_CELLS) { SectorState.UNSCANNED },
                     statusNotice = null,
                 )
             }
 
-            while (lba < totalBlocks && isActive) {
-                val readCount = minOf(batchBlocks.toLong(), totalBlocks - lba).toInt()
-                val res = driver.read10Scan(lba, readCount, blockSize, scratchBuf)
-                if (!isActive) break
-
-                totalBytesRead += readCount.toLong() * blockSize
-                val cellIdx = ((lba * TOTAL_CELLS) / totalBlocks).toInt().coerceIn(0, TOTAL_CELLS - 1)
-
-                val batchState = when {
-                    !res.passed -> {
-                        badBatches += 1
-                        driver.requestSense()
-                        triggerBadSectorPulse()
-                        SectorState.BAD
-                    }
-                    res.elapsedMs >= SLOW_THRESHOLD_MS -> SectorState.SLOW
-                    else -> SectorState.OK
-                }
-
-                val prevCellState = sectors[cellIdx]
-                val mergedState = mergeSectorState(prevCellState, batchState)
-                sectors[cellIdx] = mergedState
-                lba += readCount
-
-                val nowMs = System.nanoTime() / 1_000_000L
-                val forceEmit = batchState == SectorState.BAD || mergedState != prevCellState || lba >= totalBlocks
-                if (forceEmit || nowMs - lastUiEmitMs >= FULL_SCAN_UI_UPDATE_INTERVAL_MS) {
-                    lastUiEmitMs = nowMs
-                    val dynamicSpeed = computeDynamicSpeedMbSec(totalBytesRead, System.nanoTime() - scanStartNs)
-                    spark += dynamicSpeed.toFloat()
-                    if (spark.size > 12) spark.removeAt(0)
-                    val pct = (lba.toDouble() / totalBlocks.toDouble()).toFloat().coerceIn(0f, 1f)
-
-                    _uiState.update {
-                        it.copy(
-                            progress = pct,
-                            currentLba = lba,
-                            badLbaBatchCount = badBatches,
-                            speedMbSec = dynamicSpeed,
-                            sparkData = spark.toList(),
-                            sectors = sectors.toList(),
-                        )
-                    }
-                }
-            }
-
-            if (isActive) {
-                hapticComplete()
-                val badRegions = sectors.count { it == SectorState.BAD }
-                val finalSpeed = computeDynamicSpeedMbSec(totalBytesRead, System.nanoTime() - scanStartNs)
+            val scanner = DriveScanner(driver, totalBlocks, drive.blockSize, TOTAL_CELLS)
+            val report = scanner.fullScan(
+                isActive = { isActive },
+                onBadSector = ::triggerBadSectorPulse,
+            ) { snap ->
+                spark += snap.speedMbSec.toFloat()
+                if (spark.size > 12) spark.removeAt(0)
                 _uiState.update {
                     it.copy(
-                        runningMode = RunningMode.IDLE,
-                        taskTitle = "Full Scan Complete",
-                        progress = 1f,
-                        currentLba = totalBlocks,
-                        badLbaBatchCount = badBatches,
-                        speedMbSec = finalSpeed,
-                        sectors = sectors.toList(),
-                        statusNotice = if (badBatches > 0) {
-                            "Full Scan finished: $badBatches bad read batch(es) across $badRegions map region(s)."
-                        } else {
-                            String.format(
-                                Locale.US,
-                                "Full Scan verified all %,d LBAs (avg %.1f MB/s) — 0 bad sectors.",
-                                totalBlocks,
-                                finalSpeed,
-                            )
-                        },
+                        progress = snap.progress,
+                        currentLba = snap.currentLba,
+                        badLbaBatchCount = snap.badBatches,
+                        speedMbSec = snap.speedMbSec,
+                        sparkData = spark.toList(),
+                        sectors = snap.cells,
                     )
                 }
+            }
+            if (!isActive) return@launch
+            lastBadRanges = report.badRanges
+            hapticComplete()
+            _uiState.update {
+                it.copy(
+                    runningMode = RunningMode.IDLE,
+                    taskTitle = if (report.completed) "Full Scan Complete" else "Full Scan Aborted",
+                    progress = if (report.completed) 1f else it.progress,
+                    currentLba = if (report.completed) totalBlocks else it.currentLba,
+                    badLbaBatchCount = report.badBatches,
+                    speedMbSec = report.speedMbSec,
+                    sectors = report.cells,
+                    statusNotice = when {
+                        report.abortReason != null -> "Full Scan aborted: ${report.abortReason}."
+                        report.badRanges.isNotEmpty() -> String.format(
+                            Locale.US,
+                            "Full Scan finished: %,d unreadable LBA(s) in %d region(s) (%s).",
+                            report.badBlocks,
+                            report.badRanges.size,
+                            formatCapacityBytes(report.badBlocks * drive.blockSize),
+                        )
+                        else -> String.format(
+                            Locale.US,
+                            "Full Scan verified all %,d LBAs (avg %.1f MB/s) — 0 bad sectors.",
+                            totalBlocks,
+                            report.speedMbSec,
+                        )
+                    },
+                )
             }
         }
     }
@@ -755,74 +679,67 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
     private fun startBadSectorRepair() {
         val drive = _uiState.value.activeDrive ?: return
         val driver = activeDriver ?: return
-        val badIndices = _uiState.value.sectors.mapIndexedNotNull { idx, state ->
-            if (state == SectorState.BAD) idx else null
-        }
-        if (badIndices.isEmpty()) {
-            _uiState.update { it.copy(statusNotice = "No bad sectors flagged to repair.") }
+        val ranges = lastBadRanges
+        if (ranges.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    statusNotice = if (it.errorCount > 0) {
+                        "Run a scan again to locate the bad sectors before repairing."
+                    } else {
+                        "No bad sectors flagged to repair."
+                    },
+                )
+            }
             return
         }
 
         activeTaskJob?.cancel()
         activeTaskJob = usbSessionScope.launch {
-            val sectors = _uiState.value.sectors.toMutableList()
             val spark = _uiState.value.sparkData.toMutableList()
-            val chunkSpan = (drive.totalBlocks / TOTAL_CELLS).coerceAtLeast(1L)
+            val scanner = DriveScanner(driver, drive.totalBlocks, drive.blockSize, TOTAL_CELLS)
 
             _uiState.update {
                 it.copy(
                     activeRoute = ActiveRoute.DASHBOARD,
                     runningMode = RunningMode.REPAIR,
-                    taskTitle = "Zero-Fill & VERIFY(10) Repair",
+                    taskTitle = "Zero-Fill & Verify Repair",
                     progress = 0f,
                     statusNotice = null,
                 )
             }
 
-            var repaired = 0
-            badIndices.forEachIndexed { step, cellIdx ->
-                if (!isActive) return@forEachIndexed
-                val targetLba = (cellIdx * chunkSpan).coerceAtMost((drive.totalBlocks - 1L).coerceAtLeast(0L))
-                val writeBlocks = minOf(
-                    QUICK_SCAN_BLOCKS_PER_SAMPLE.toLong(),
-                    (drive.totalBlocks - targetLba).coerceAtLeast(1L),
-                ).toInt()
-                val zeroBuf = ByteArray(writeBlocks * drive.blockSize)
-
-                val wr = driver.write10(targetLba, zeroBuf, drive.blockSize)
-                val vr = if (wr.passed) driver.verify10(targetLba, writeBlocks) else wr
-                if (vr.passed) {
-                    sectors[cellIdx] = SectorState.OK
-                    repaired += 1
-                } else {
-                    driver.requestSense()
-                }
-
-                val mbPerSec = (zeroBuf.size / (1024.0 * 1024.0)) / (wr.elapsedMs.coerceAtLeast(1L) / 1000.0)
-                spark += mbPerSec.toFloat()
+            val report = scanner.repair(ranges, isActive = { isActive }) { done, total, lba, speed ->
+                spark += speed.toFloat()
                 if (spark.size > 10) spark.removeAt(0)
-
                 _uiState.update {
                     it.copy(
-                        progress = (step + 1).toFloat() / badIndices.size,
-                        currentLba = targetLba,
-                        speedMbSec = mbPerSec,
+                        progress = done.toFloat() / total,
+                        currentLba = lba,
+                        speedMbSec = speed,
                         sparkData = spark.toList(),
-                        sectors = sectors.toList(),
                     )
                 }
             }
+            if (!isActive) return@launch
 
-            driver.synchronizeCache10()
-            if (isActive) {
-                hapticComplete()
-                _uiState.update {
-                    it.copy(
-                        runningMode = RunningMode.IDLE,
-                        taskTitle = if (repaired == badIndices.size) "Bad Sectors Reallocated" else "Repair Partial",
-                        statusNotice = "Zero-filled & verified $repaired / ${badIndices.size} bad LBA cluster(s).",
-                    )
-                }
+            // Re-map cells: a cell stays BAD only if a still-failing range lies in it.
+            val stillBadCells = report.failedRanges.flatMap { r ->
+                (scanner.cellForLba(r.lba)..scanner.cellForLba(r.endExclusive - 1)).toList()
+            }.toSet()
+            lastBadRanges = report.failedRanges
+            hapticComplete()
+            _uiState.update { state ->
+                state.copy(
+                    runningMode = RunningMode.IDLE,
+                    taskTitle = if (report.failedRanges.isEmpty()) "Bad Sectors Reallocated" else "Repair Partial",
+                    progress = 1f,
+                    sectors = state.sectors.mapIndexed { idx, s ->
+                        if (s == SectorState.BAD && idx !in stillBadCells) SectorState.OK else s
+                    },
+                    statusNotice = report.abortReason?.let { "Repair stopped: $it." }
+                        ?: "Zero-filled & verified ${report.repairedRanges} / ${report.repairedRanges + report.failedRanges.size} bad region(s)." +
+                        if (report.failedRanges.isNotEmpty()) " Remaining regions are permanently damaged — replace the drive." else "",
+                )
             }
         }
     }
@@ -830,13 +747,21 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
     private fun startFormatDrive() {
         val drive = _uiState.value.activeDrive ?: return
         val driver = activeDriver ?: return
+        if (drive.totalBlocks <= 0L) {
+            _uiState.update { it.copy(statusNotice = "Drive reports 0 blocks; cannot format.") }
+            return
+        }
+        Fat32Formatter.computeLayout(drive.totalBlocks, drive.blockSize).onFailure { err ->
+            _uiState.update { it.copy(statusNotice = "Cannot format: ${err.message}") }
+            return
+        }
 
         val sectors = MutableList(TOTAL_CELLS) { SectorState.UNSCANNED }
         _uiState.update {
             it.copy(
                 activeRoute = ActiveRoute.DASHBOARD,
                 runningMode = RunningMode.FORMAT,
-                taskTitle = "Preparing Raw FAT32 Format",
+                taskTitle = "Preparing FAT32 Format",
                 progress = 0f,
                 currentLba = 0L,
                 speedMbSec = 0.0,
@@ -848,12 +773,17 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
         activeTaskJob?.cancel()
         activeTaskJob = usbSessionScope.launch {
             val spark = mutableListOf<Float>()
+            var lastEmitNs = 0L
 
             val res = Fat32Formatter.formatFat32(
                 driver = driver,
                 totalBlocks = drive.totalBlocks,
                 blockSize = drive.blockSize,
+                isCancelled = { !isActive },
             ) { p ->
+                val now = System.nanoTime()
+                if (p.fraction < 1f && now - lastEmitNs < 100_000_000L) return@formatFat32
+                lastEmitNs = now
                 val fillTo = (p.fraction * TOTAL_CELLS).toInt().coerceIn(0, TOTAL_CELLS)
                 for (i in 0 until fillTo) sectors[i] = SectorState.OK
                 spark += p.speedMbSec.toFloat()
@@ -869,8 +799,10 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                     )
                 }
             }
+            if (!isActive) return@launch
 
-            res.onSuccess {
+            res.onSuccess { layout ->
+                lastBadRanges = emptyList()
                 val updatedPartTable = driver.readPartitionTable(drive.blockSize)
                 hapticComplete()
                 _uiState.update { state ->
@@ -878,12 +810,15 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
                         runningMode = RunningMode.IDLE,
                         taskTitle = "FAT32 Format Complete",
                         progress = 1f,
+                        sectors = List(TOTAL_CELLS) { SectorState.UNSCANNED },
                         activeDrive = state.activeDrive?.copy(
                             partitionScheme = updatedPartTable.scheme,
                             diskGuid = updatedPartTable.diskGuid,
                             partitions = updatedPartTable.partitions,
                         ),
-                        statusNotice = "Clean MBR + FAT32 volume written to ${drive.productName}.",
+                        statusNotice = "FAT32 volume created on ${drive.productName}: " +
+                            "${formatCapacityBytes(layout.freeClusters * layout.clusterBytes)} free, " +
+                            "${formatCapacityBytes(layout.clusterBytes.toLong())} clusters. Eject to use it in File Manager.",
                     )
                 }
             }.onFailure { err ->
@@ -906,11 +841,11 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
             it.copy(
                 runningMode = RunningMode.IDLE,
                 taskTitle = "Operation Cancelled",
-                statusNotice = String.format(
-                    Locale.US,
-                    "Operation cancelled at LBA %,d.",
-                    it.currentLba,
-                ),
+                statusNotice = if (it.runningMode == RunningMode.FORMAT) {
+                    "Format cancelled — the drive has no valid file system now. Run Format again before using it."
+                } else {
+                    String.format(Locale.US, "Operation cancelled at LBA %,d.", it.currentLba)
+                },
             )
         }
     }
