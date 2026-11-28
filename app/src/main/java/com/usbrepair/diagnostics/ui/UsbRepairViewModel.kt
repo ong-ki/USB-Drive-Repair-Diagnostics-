@@ -560,6 +560,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
             val report = scanner.quickScan(
                 isActive = { isActive },
                 onBadSector = ::triggerBadSectorPulse,
+                onStatus = { msg -> _uiState.update { it.copy(taskTitle = msg ?: "Quick Scan (100 samples)") } },
             ) { snap ->
                 spark += snap.speedMbSec.toFloat()
                 if (spark.size > 10) spark.removeAt(0)
@@ -629,6 +630,7 @@ class UsbRepairViewModel(application: Application) : AndroidViewModel(applicatio
             val report = scanner.fullScan(
                 isActive = { isActive },
                 onBadSector = ::triggerBadSectorPulse,
+                onStatus = { msg -> _uiState.update { it.copy(taskTitle = msg ?: "Full Scan (All LBAs)") } },
             ) { snap ->
                 spark += snap.speedMbSec.toFloat()
                 if (spark.size > 12) spark.removeAt(0)

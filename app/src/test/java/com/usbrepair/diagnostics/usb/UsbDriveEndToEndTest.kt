@@ -236,4 +236,30 @@ class UsbDriveEndToEndTest {
         assertEquals(0x88.toByte(), cdb[0])
         assertEquals(0x1_0000_0000L, ByteBuffer.wrap(cdb, 2, 8).long)
     }
+
+    @Test
+    fun scan_controllerHangsPermanently_abortsQuicklyWithMessage() {
+        val sim = newDrive("hang_forever", 32L shl 20)
+        sim.hangRange = 20_000L..Long.MAX_VALUE
+        val driver = ScsiBotDriver(sim)
+        val statuses = mutableListOf<String>()
+        val r = DriveScanner(driver, sim.totalBlocks, 512).fullScan({ true }, onStatus = { it?.let(statuses::add) }) {}
+        assertFalse(r.completed)
+        assertNotNull(r.abortReason)
+        assertTrue("took ${sim.bulkInTimeouts} timeouts", sim.bulkInTimeouts <= 40)
+        assertTrue("UI must be told about the stall", statuses.isNotEmpty())
+        assertTrue(r.badRanges.isNotEmpty())
+    }
+
+    @Test
+    fun scan_controllerHangsOnOneRegion_continuesPastIt() {
+        val sim = newDrive("hang_region", 32L shl 20)
+        sim.hangRange = 20_000L..20_050L
+        val driver = ScsiBotDriver(sim)
+        val r = DriveScanner(driver, sim.totalBlocks, 512).fullScan({ true }) {}
+        assertTrue(r.abortReason, r.completed)
+        assertTrue(r.badRanges.any { 20_000L >= it.lba && 20_000L < it.endExclusive })
+        assertTrue("took ${sim.bulkInTimeouts} timeouts", sim.bulkInTimeouts <= 40)
+        assertEquals(SectorState.OK, driver.let { _ -> r.cells[99] }.let { if (it == SectorState.SLOW) SectorState.OK else it })
+    }
 }

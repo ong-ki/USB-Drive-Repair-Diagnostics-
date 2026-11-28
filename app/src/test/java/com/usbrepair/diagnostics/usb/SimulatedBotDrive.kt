@@ -27,6 +27,8 @@ class SimulatedBotDrive(
     var writeProtected: Boolean = false,
     var unitAttentionCount: Int = 0,
     var errorStyle: ErrorStyle = ErrorStyle.STALL,
+    /** Reads touching these LBAs make the controller hang: no data and no CSW (host sees timeouts). */
+    var hangRange: LongRange? = null,
 ) : BulkTransport {
 
     enum class ErrorStyle {
@@ -54,6 +56,11 @@ class SimulatedBotDrive(
     private var inHalted = false
     private var cswReady = false
     private var stallDataIn = false
+    private var hung = false
+
+    /** Number of bulk-IN transfers that timed out because the controller hung. */
+    var bulkInTimeouts = 0
+        private set
 
     // --- sense ---
     private var senseKey = 0
@@ -94,6 +101,10 @@ class SimulatedBotDrive(
     }
 
     override fun bulkIn(buffer: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int {
+        if (hung) {
+            bulkInTimeouts++
+            return -1
+        }
         if (inHalted) return -1
         val di = dataIn
         if (stallDataIn) {
@@ -132,6 +143,7 @@ class SimulatedBotDrive(
     }
 
     override fun bulkOnlyMassStorageReset() {
+        hung = false
         dataIn = null
         outBuf = null
         cswReady = false
@@ -217,6 +229,10 @@ class SimulatedBotDrive(
                     be.getLong(2) to be.getInt(10)
                 }
                 readCommands += lba to count
+                if (hangRange?.let { lba <= it.last && lba + count - 1 >= it.first } == true) {
+                    hung = true
+                    return
+                }
                 if (lba + count > totalBlocks) return fail(0x05, 0x21, 0x00, directionIn)
                 if ((lba until lba + count).any { it in badBlocks }) return fail(0x03, 0x11, 0x00, directionIn)
                 val data = ByteArray(count * blockSize)

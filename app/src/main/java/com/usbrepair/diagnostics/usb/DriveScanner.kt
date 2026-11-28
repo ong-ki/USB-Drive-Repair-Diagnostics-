@@ -50,8 +50,13 @@ class DriveScanner(
         const val FULL_SCAN_BATCH_BYTES = 64 * 1024
         const val FULL_SCAN_SUBDIVISIONS = 8
         const val SLOW_THRESHOLD_MS = 150L
+
+        /** A healthy flash drive answers a 64 KB read in milliseconds; 3 s means it is hung. */
+        const val SCAN_TIMEOUT_MS = 3000
         private const val UI_INTERVAL_NS = 120_000_000L
-        private const val MAX_CONSECUTIVE_TRANSPORT_ERRORS = 16
+
+        /** Give up when this many consecutive batches fail without any CSW (hung controller). */
+        private const val MAX_CONSECUTIVE_TRANSPORT_ERRORS = 4
 
         fun speedMbSec(bytes: Long, elapsedNs: Long): Double {
             if (bytes <= 0L) return 0.0
@@ -101,23 +106,21 @@ class DriveScanner(
      * One READ with sense handling: UNIT ATTENTION / BECOMING READY / ABORTED COMMAND are retried
      * once, so a single bus hiccup doesn't get reported as a bad sector.
      */
-    private fun readOnce(lba: Long, count: Int, scratch: ByteArray?): Attempt {
-        var res = if (scratch != null) {
-            driver.read10Scan(lba, count, safeBlockSize, scratch)
+    private fun readOnce(lba: Long, count: Int, scratch: ByteArray?, onStatus: (String?) -> Unit = {}): Attempt {
+        fun doRead() = if (scratch != null) {
+            driver.read10Scan(lba, count, safeBlockSize, scratch, SCAN_TIMEOUT_MS)
         } else {
-            driver.readBlocks(lba, count, safeBlockSize)
+            driver.readBlocks(lba, count, safeBlockSize, SCAN_TIMEOUT_MS)
         }
+        var res = doRead()
         if (res.passed) return Attempt(ReadOutcome.OK, res.elapsedMs)
         if (driver.isClosed) return Attempt(ReadOutcome.TRANSPORT, res.elapsedMs)
+        onStatus(String.format(java.util.Locale.US, "Drive slow to respond at LBA %,d — recovering…", lba))
 
         val sense = if (res.cswStatus == 1) driver.requestSense() else null
         val transient = res.cswStatus != 1 || sense?.isTransient == true
         if (transient) {
-            res = if (scratch != null) {
-                driver.read10Scan(lba, count, safeBlockSize, scratch)
-            } else {
-                driver.readBlocks(lba, count, safeBlockSize)
-            }
+            res = doRead()
             if (res.passed) return Attempt(ReadOutcome.OK, res.elapsedMs)
             if (res.cswStatus == 1) driver.requestSense()
         }
@@ -135,6 +138,7 @@ class DriveScanner(
     fun quickScan(
         isActive: () -> Boolean,
         onBadSector: () -> Unit = {},
+        onStatus: (String?) -> Unit = {},
         onProgress: (ScanSnapshot) -> Unit,
     ): ScanReport {
         val cells = MutableList(cellCount) { SectorState.UNSCANNED }
@@ -158,7 +162,7 @@ class DriveScanner(
                 else -> cellStart + (span - count) / 2
             }
 
-            val attempt = readOnce(lba, count, null)
+            val attempt = readOnce(lba, count, null, onStatus)
             bytes += count.toLong() * safeBlockSize
             cells[cell] = when (attempt.outcome) {
                 ReadOutcome.OK -> if (attempt.elapsedMs >= SLOW_THRESHOLD_MS) SectorState.SLOW else SectorState.OK
@@ -172,7 +176,7 @@ class DriveScanner(
             transportErrors = if (attempt.outcome == ReadOutcome.TRANSPORT) transportErrors + 1 else 0
             if (driver.isClosed) return report(false, cells, bad, badBatches, bytes, startNs, "USB device disconnected")
             if (transportErrors >= MAX_CONSECUTIVE_TRANSPORT_ERRORS) {
-                return report(false, cells, bad, badBatches, bytes, startNs, "Drive stopped responding")
+                return report(false, cells, bad, badBatches, bytes, startNs, String.format(java.util.Locale.US, "Drive stopped responding near LBA %,d (controller hung — re-plug the drive)", lba))
             }
 
             onProgress(
@@ -197,6 +201,7 @@ class DriveScanner(
     fun fullScan(
         isActive: () -> Boolean,
         onBadSector: () -> Unit = {},
+        onStatus: (String?) -> Unit = {},
         onProgress: (ScanSnapshot) -> Unit,
     ): ScanReport {
         val cells = MutableList(cellCount) { SectorState.UNSCANNED }
@@ -209,11 +214,12 @@ class DriveScanner(
         var transportErrors = 0
         var lastEmitNs = 0L
         var lba = 0L
+        var stalled = false
 
         while (lba < totalBlocks) {
             if (!isActive()) return report(false, cells, bad, badBatches, bytes, startNs)
             val count = minOf(batchBlocks.toLong(), totalBlocks - lba).toInt()
-            val attempt = readOnce(lba, count, scratch)
+            val attempt = readOnce(lba, count, scratch, onStatus)
             bytes += count.toLong() * safeBlockSize
 
             val firstCell = cellForLba(lba)
@@ -224,10 +230,19 @@ class DriveScanner(
                 val state = if (attempt.elapsedMs >= SLOW_THRESHOLD_MS) SectorState.SLOW else SectorState.OK
                 for (c in firstCell..lastCell) cells[c] = mergeSectorState(cells[c], state)
                 transportErrors = 0
+                if (stalled) { stalled = false; onStatus(null) }
             } else {
+                stalled = true
                 badBatches++
                 onBadSector()
-                bad += locateBadBlocks(lba, count, scratch, isActive)
+                // CHECK CONDITION = the drive answered, so narrowing the range is cheap.
+                // A transport failure means the controller hung; re-reading 8 sub-ranges would
+                // just hang 8 more times, so flag the whole batch and move on.
+                bad += if (attempt.outcome == ReadOutcome.BAD) {
+                    locateBadBlocks(lba, count, scratch, isActive)
+                } else {
+                    listOf(BadBlockRange(lba, count))
+                }
                 for (c in firstCell..lastCell) cells[c] = SectorState.BAD
                 transportErrors = if (attempt.outcome == ReadOutcome.TRANSPORT) transportErrors + 1 else 0
             }
@@ -235,7 +250,7 @@ class DriveScanner(
 
             if (driver.isClosed) return report(false, cells, bad, badBatches, bytes, startNs, "USB device disconnected")
             if (transportErrors >= MAX_CONSECUTIVE_TRANSPORT_ERRORS) {
-                return report(false, cells, bad, badBatches, bytes, startNs, "Drive stopped responding")
+                return report(false, cells, bad, badBatches, bytes, startNs, String.format(java.util.Locale.US, "Drive stopped responding near LBA %,d (controller hung — re-plug the drive)", lba))
             }
 
             val now = System.nanoTime()
